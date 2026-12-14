@@ -13,6 +13,16 @@ export component SearchPage inherits Rectangle {
     property <bool> typing: App.search-text != "";
     property <length> header-h: typing ? 92px : 172px;
     property <length> col-w: (self.width - 2 * pad - 24px) / 2;
+    property <bool> focus-requested: App.search-focus && !App.classic;
+    function focus-search() {
+        if focus-requested {
+            field.focus();
+            App.search-focus = false;
+        }
+    }
+    init => { focus-search(); }
+    changed focus-requested => { focus-search(); }
+
     property <bool> tracks-only: App.search-tracks-only;
     changed tracks-only => {
         if !App.scroll-hold {

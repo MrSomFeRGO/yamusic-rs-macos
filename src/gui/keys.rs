@@ -1,7 +1,7 @@
 //! Горячие клавиши, как в официальном приложении (`ShortcutsProvider`).
 //!
 //! - Клавиша узнаётся по физическому коду (`KeyboardEvent.code`), раскладка не важна.
-//! - С любым модификатором (Ctrl, Shift, Alt, Win) не срабатывает.
+//! - Клавиши плеера с модификаторами не срабатывают. На macOS есть отдельные сочетания с Cmd.
 //! - Пока фокус в поле ввода, все клавиши достаются полю.
 //! - При удержании повторяются только громкость, переходы и перемотка.
 //! - Действие то же, что у кнопки: клавиши вызывают те же колбэки.
@@ -322,11 +322,11 @@ pub(super) fn set_modifiers(m: ModifiersState) {
     MODS.set(m);
 }
 
-/// Латинская буква под клавишей при зажатом Ctrl: Slint узнаёт Ctrl+C, Ctrl+V и другие по тексту,
-/// а в русской раскладке текст кириллический.
-pub(super) fn ctrl_letter(code: KeyCode) -> Option<char> {
-    let mods = MODS.get();
-    if !mods.control_key() || mods.alt_key() || mods.super_key() {
+/// Slint распознаёт команды редактирования по буквам. Берём латинскую букву по физической клавише.
+pub(super) fn shortcut_letter(code: KeyCode) -> Option<char> {
+    let mods = MODS.get() - ModifiersState::SHIFT;
+    let primary = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
+    if mods != primary {
         return None;
     }
     let letters = [
@@ -370,6 +370,11 @@ pub(super) fn on_mouse_down() {
     });
 }
 
+#[cfg(target_os = "macos")]
+fn mac_shortcut(code: KeyCode, mods: ModifiersState) -> bool {
+    mods == ModifiersState::SUPER && matches!(code, KeyCode::KeyF | KeyCode::KeyW | KeyCode::KeyM | KeyCode::Comma | KeyCode::KeyQ)
+}
+
 /// Событие клавиатуры окна. `true` — клавиша обработана, интерфейсу её не передавать.
 pub(super) fn on_key(code: KeyCode, pressed: bool, repeat: bool) -> bool {
     if !pressed {
@@ -384,7 +389,41 @@ pub(super) fn on_key(code: KeyCode, pressed: bool, repeat: bool) -> bool {
     if repeat && action(code, MODS.get(), true).is_none() && TAKEN.with(|t| t.borrow().contains(&code)) {
         return true;
     }
-    let mut done = capture(code);
+    #[cfg(target_os = "macos")]
+    let command = mac_shortcut(code, MODS.get());
+    #[cfg(not(target_os = "macos"))]
+    let command = false;
+    let mut done = command || capture(code);
+    #[cfg(target_os = "macos")]
+    if command && !repeat {
+        with_ctx(|c| {
+            let ui = c.ui();
+            let app = ui.global::<App>();
+            match code {
+                KeyCode::KeyW => app.invoke_close(),
+                KeyCode::KeyM => app.invoke_minimize(),
+                KeyCode::KeyQ => super::shell::quit(),
+                KeyCode::KeyF | KeyCode::Comma if !app.get_logged_out() => {
+                    if app.get_mini() {
+                        app.invoke_toggle_mini();
+                    }
+                    app.set_fullscreen(false);
+                    ui.global::<Classic>().invoke_close_pages();
+                    if code == KeyCode::Comma {
+                        app.invoke_search_dismiss();
+                        app.set_blur_tick(app.get_blur_tick() + 1);
+                        c.navigate(Page::Settings, None, true);
+                    } else {
+                        if !app.get_classic() && app.get_page() != Page::Search {
+                            c.navigate(Page::Search, None, true);
+                        }
+                        app.set_search_focus(true);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
     with_ctx(|c| {
         if done || c.ui().global::<App>().get_text_focused() {
             return;
@@ -537,6 +576,25 @@ mod tests {
             assert_eq!(action(KeyCode::KeyK, m, false), None);
             assert_eq!(action(KeyCode::ArrowRight, m, false), None);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_shortcuts_use_physical_keys() {
+        for code in [KeyCode::KeyF, KeyCode::KeyW, KeyCode::KeyM, KeyCode::Comma, KeyCode::KeyQ] {
+            assert!(mac_shortcut(code, ModifiersState::SUPER));
+            assert!(!mac_shortcut(code, ModifiersState::CONTROL));
+            assert!(!mac_shortcut(code, ModifiersState::SUPER | ModifiersState::SHIFT));
+        }
+        let editing = [(KeyCode::KeyA, 'a'), (KeyCode::KeyC, 'c'), (KeyCode::KeyV, 'v'), (KeyCode::KeyX, 'x'), (KeyCode::KeyZ, 'z')];
+        set_modifiers(ModifiersState::SUPER);
+        for (code, letter) in editing {
+            assert!(!mac_shortcut(code, MODS.get()));
+            assert_eq!(shortcut_letter(code), Some(letter));
+        }
+        set_modifiers(ModifiersState::CONTROL);
+        assert_eq!(shortcut_letter(KeyCode::KeyC), None);
+        set_modifiers(ModifiersState::empty());
     }
 
     #[test]

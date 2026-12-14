@@ -474,10 +474,10 @@ impl Ctx {
         let mounted = on && app.get_page() == Page::Wave && !app.get_logged_out();
         // За полноэкранным плеером, в мини-плеере, в трее и в свёрнутом окне пятна не видно.
         // Под Wayland Slint может считать окно свёрнутым и после разворачивания из панели
-        // (см. `sys::minimize`), поэтому вне Windows смотрим только на видимость.
-        #[cfg(windows)]
+        // (см. `sys::minimize`), поэтому на Linux смотрим только на видимость.
+        #[cfg(any(windows, target_os = "macos"))]
         let shown = sys::is_shown(w) && !sys::is_minimized(w);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let shown = w.is_visible();
         let visible = sys::created(w) && shown && !app.get_fullscreen() && !app.get_mini();
         app.set_vibe_anim(on);

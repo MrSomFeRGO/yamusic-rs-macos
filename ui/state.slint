@@ -473,7 +473,7 @@ export global App {
     callback artist-wave();
     callback like-queue(int);
     // Поиск классического интерфейса: подсказки по мере ввода, результаты по Enter.
-    in property <int> search-focus;
+    in-out property <bool> search-focus;
     in property <bool> suggest-open;
     in property <CardItem> suggest-best;
     in property <[string]> suggest-texts;
@@ -513,6 +513,8 @@ export global App {
     in property <bool> autostart;
     // На Linux нет трея и словарей официального клиента.
     in property <bool> linux;
+    in-out property <bool> macos: false;
+    in-out property <bool> native-fullscreen: false;
     // Есть словари для en/uz/kk (из установленного официального клиента).
     in property <bool> translations: true;
 

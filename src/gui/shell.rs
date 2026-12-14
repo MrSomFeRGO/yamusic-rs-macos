@@ -18,7 +18,9 @@ use crate::sprites::Sprite;
 
 use super::{keys, wheel, with_ctx, App, AppWindow, CTX, Icons};
 #[cfg(windows)]
-use super::{modals::SUPPORT_CHAT, Theme};
+use super::modals::SUPPORT_CHAT;
+#[cfg(any(windows, target_os = "macos"))]
+use super::Theme;
 
 /// Масштаб как у оригинала: начиная с 1920 CSS-пикселей ширины корневой шрифт
 /// `0.75rem + 0.3vw`, и всё, что задано в rem, растёт вместе с ним.
@@ -112,13 +114,13 @@ pub(super) fn sync_decorations(ui: &AppWindow) {
     sync_titlebar(ui);
 }
 
-/// Тёмный или светлый заголовок окна на Windows в тон теме приложения.
+/// Тёмный или светлый системный заголовок окна в тон теме приложения.
 pub(super) fn sync_titlebar(ui: &AppWindow) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if ui.global::<App>().get_system_frame() && !ui.global::<App>().get_mini() {
         sys::set_dark_titlebar(ui.window(), ui.global::<Theme>().get_dark());
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = ui;
 }
 
@@ -151,9 +153,9 @@ fn after_window_mode_change(ui: &AppWindow) {
 }
 
 fn window_maximized(w: &slint::Window) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     { sys::is_maximized(w) }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     { w.is_maximized() }
 }
 
@@ -177,7 +179,14 @@ fn after_dpi_change() {
 }
 
 pub(super) fn quit() {
+    with_ctx(|c| {
+        c.player.leave();
+        save_places(&c.ui(), &c.places);
+    });
     platform::cleanup_tray();
+    sys::cleanup();
+    #[cfg(target_os = "macos")]
+    sys::reply_to_termination();
     let _ = slint::quit_event_loop();
 }
 
@@ -197,7 +206,7 @@ fn window_pos(w: &slint::Window) -> Option<slint::PhysicalPosition> {
 }
 
 
-pub(super) fn save_places(ui: &AppWindow, places: &Places) {
+fn save_places(ui: &AppWindow, places: &Places) {
     let w = ui.window();
     if !sys::created(w) || w.is_minimized() {
         return;
@@ -254,6 +263,10 @@ fn keep_on_screen(w: &slint::Window) {
 
 /// Показать окно: при запуске в трей оно ещё не создано, после закрытия в трей — спрятано.
 pub(super) fn reveal(ui: &AppWindow) {
+    // На macOS winit может создать скрытое окно ещё до первого show().
+    #[cfg(target_os = "macos")]
+    let first = !ui.window().is_visible();
+    #[cfg(not(target_os = "macos"))]
     let first = !sys::created(ui.window());
     if let Err(e) = ui.show() {
         log(format!("окно не показалось: {e}"));
@@ -286,6 +299,10 @@ fn finish_reveal(weak: slint::Weak<AppWindow>, first: bool, tries: u32) {
         apply_ui_scale(&ui);
         sys::prepare(ui.window());
         sync_decorations(&ui);
+        #[cfg(target_os = "macos")]
+        sys::watch_native_fullscreen(ui.window(), |fullscreen| {
+            with_ctx(|c| c.ui().global::<App>().set_native_fullscreen(fullscreen));
+        });
         keep_on_screen(ui.window());
     }
     sys::raise(ui.window());
@@ -341,6 +358,11 @@ thread_local! {
     static UPDATE: RefCell<Option<yamusic_core::update::Release>> = const { RefCell::new(None) };
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn latest_release_url() -> String {
+    format!("{}/releases/latest", crate::platform::update::APP.release_repository())
+}
+
 pub(super) fn clear_update() {
     UPDATE.with(|u| *u.borrow_mut() = None);
 }
@@ -358,7 +380,7 @@ fn check_updates(weak: &slint::Weak<AppWindow>) {
         app.set_update_failed(res.is_err());
         let status = match res {
             Ok(Some(r)) => {
-                app.set_update_can_install(cfg!(windows) && r.exe.is_some());
+                app.set_update_can_install(cfg!(any(windows, target_os = "macos")) && r.exe.is_some());
                 app.set_update_version(r.version.clone().into());
                 let status = format!("Проверено в {time}: доступна версия {}", r.version);
                 UPDATE.with(|u| *u.borrow_mut() = Some(r));
@@ -407,27 +429,59 @@ pub(super) fn start_updates(ui: &AppWindow) {
             sys::open_url(&yamusic_core::update::changes_url(crate::platform::update::APP, &r.version));
         }
     });
-    ui.global::<App>().on_update_install(|| {
+    let weak = ui.as_weak();
+    ui.global::<App>().on_update_install(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        if app.get_update_busy() {
+            return;
+        }
         let Some(r) = UPDATE.with(|u| u.borrow().clone()) else { return };
         let notify_only = CTX.with(|c| {
             c.borrow().as_ref().is_some_and(|c| c.st.borrow().cfg.update_notify_only)
         });
-        if notify_only || !cfg!(windows) || r.exe.is_none() {
+        if notify_only || !app.get_update_can_install() {
+            #[cfg(target_os = "macos")]
+            sys::open_url(&latest_release_url());
+            #[cfg(not(target_os = "macos"))]
             sys::open_url(&r.page);
             return;
         }
-        with_ctx(|c| c.ui().global::<App>().set_update_busy(true));
+        app.set_update_busy(true);
+        #[cfg(target_os = "macos")]
+        let weak = weak.clone();
         std::thread::spawn(move || {
-            let res = crate::platform::update::install(&r).and_then(|exe| crate::platform::update::relaunch(&exe));
+            use crate::platform::update::install;
+            #[cfg(not(target_os = "macos"))]
+            let res = install(&r).and_then(|path| crate::platform::update::relaunch(&path));
+            #[cfg(target_os = "macos")]
+            let res = {
+                let mut previous = None;
+                install(&r, |downloaded, total| {
+                    let percent = downloaded.saturating_mul(100).checked_div(total).unwrap_or(0);
+                    if previous != Some(percent) {
+                        previous = Some(percent);
+                        let _ = weak.upgrade_in_event_loop(move |ui| {
+                            ui.global::<App>().set_update_status(format!("Загрузка обновления: {percent}%").into());
+                        });
+                    }
+                })
+            };
             let _ = slint::invoke_from_event_loop(move || match res {
                 // Новая версия ждёт, пока мы закроемся.
                 Ok(()) => quit(),
                 Err(e) => {
                     log(format!("обновление: {e}"));
                     with_ctx(|c| {
-                        c.ui().global::<App>().set_update_busy(false);
-                        c.toast(format!("Не удалось обновить: {e}"));
+                        let ui = c.ui();
+                        let app = ui.global::<App>();
+                        app.set_update_busy(false);
+                        let message = format!("Не удалось обновить: {e}");
+                        #[cfg(target_os = "macos")]
+                        app.set_update_status(message.clone().into());
+                        c.toast(message);
                     });
+                    #[cfg(not(target_os = "macos"))]
                     sys::open_url(&r.page);
                 }
             });
@@ -606,33 +660,58 @@ pub(super) fn set_icons(ui: &AppWindow, sprite: &Sprite) {
     icons.set_upload(get("upload_xxs"));
 }
 
-/// Медиаклавиши и системный плеер (SMTC на Windows, MPRIS на Linux).
+/// Медиаклавиши и системный плеер.
 fn install_media(ui: &AppWindow, player: &Player) {
+    use platform::MediaEvent;
+
+    let handle = |ui: &AppWindow, p: &Player, event| {
+        let app = ui.global::<App>();
+        let s = p.state();
+        match event {
+            MediaEvent::PlayPause => app.invoke_play_pause(),
+            MediaEvent::Play if !s.playing => app.invoke_play_pause(),
+            MediaEvent::Pause if s.playing => app.invoke_play_pause(),
+            MediaEvent::Play | MediaEvent::Pause => {}
+            MediaEvent::Next => p.send(Cmd::Next),
+            MediaEvent::Prev => p.send(Cmd::Prev),
+            MediaEvent::Seek(sec) => p.send(Cmd::Seek(sec)),
+            MediaEvent::SeekBy(sec) => p.send(Cmd::Seek((s.position + sec).max(0.0))),
+            MediaEvent::Volume(v) => app.invoke_set_volume(v),
+            MediaEvent::Repeat(repeat) => p.send(Cmd::Repeat(repeat)),
+            MediaEvent::Shuffle(on) => p.send(Cmd::Shuffle(on)),
+            #[cfg(target_os = "macos")]
+            MediaEvent::Like => app.invoke_like(),
+            MediaEvent::Raise => reveal(ui),
+            MediaEvent::Quit => quit(),
+        }
+    };
     let weak = ui.as_weak();
     let p = player.clone();
-    platform::install_media(player, move |e| {
+    let on_event = move |event| {
         let p = p.clone();
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            use platform::MediaEvent;
-            let app = ui.global::<App>();
-            let s = p.state();
-            match e {
-                MediaEvent::PlayPause => app.invoke_play_pause(),
-                MediaEvent::Play if !s.playing => app.invoke_play_pause(),
-                MediaEvent::Pause if s.playing => app.invoke_play_pause(),
-                MediaEvent::Play | MediaEvent::Pause => {}
-                MediaEvent::Next => p.send(Cmd::Next),
-                MediaEvent::Prev => p.send(Cmd::Prev),
-                MediaEvent::Seek(sec) => p.send(Cmd::Seek(sec)),
-                MediaEvent::SeekBy(sec) => p.send(Cmd::Seek((s.position + sec).max(0.0))),
-                MediaEvent::Volume(v) => app.invoke_set_volume(v),
-                MediaEvent::Repeat(repeat) => p.send(Cmd::Repeat(repeat)),
-                MediaEvent::Shuffle(on) => p.send(Cmd::Shuffle(on)),
-                MediaEvent::Raise => reveal(&ui),
-                MediaEvent::Quit => quit(),
+        let _ = weak.upgrade_in_event_loop(move |ui| handle(&ui, &p, event));
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let weak = ui.as_weak();
+        let player = player.clone();
+        let on_event = on_event.clone();
+        platform::install_tray(move |event| {
+            // Отслеживание NSMenu задерживает события Slint до закрытия меню.
+            match event {
+                MediaEvent::Raise | MediaEvent::Quit => on_event(event),
+                MediaEvent::Seek(seconds) => {
+                    player.seek(seconds);
+                }
+                _ => {
+                    if let Some(ui) = weak.upgrade() {
+                        handle(&ui, &player, event);
+                    }
+                }
             }
         });
-    });
+    }
+    platform::install_media(player, on_event);
 }
 
 #[cfg(windows)]
@@ -754,12 +833,13 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
             if app.get_classic() {
                 pl.classic_mini.set(Some(w.size()));
             }
-            app.set_mini(false);
             // Только если плашку всё же развернули: лишний set_maximized(false) на мониторе
             // со 125% возвращал обычное окно в 1,25 раза больше прежнего.
+            #[cfg(not(target_os = "macos"))]
             if window_maximized(w) {
                 w.set_maximized(false);
             }
+            app.set_mini(false);
             #[cfg(windows)]
             sys::set_frame(w, frame(&ui));
             w.with_winit_window(|ww| {
@@ -814,10 +894,7 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
     let weak = ui.as_weak();
     app.on_toggle_maximize(move || {
         if let Some(ui) = weak.upgrade() {
-            #[cfg(windows)]
-            let m = !sys::is_maximized(ui.window());
-            #[cfg(not(windows))]
-            let m = !ui.window().is_maximized();
+            let m = !window_maximized(ui.window());
             ui.window().set_maximized(m);
             ui.global::<App>().set_maximized(m);
         }
@@ -848,9 +925,29 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
         });
         install_tray(ui, player);
     }
+    #[cfg(target_os = "macos")]
+    {
+        let weak = ui.as_weak();
+        app.on_close(move || {
+            if let Some(ui) = weak.upgrade() {
+                sys::hide(ui.window());
+            }
+        });
+        sys::bind_application(
+            || with_ctx(|c| {
+                let ui = c.ui();
+                let w = ui.window();
+                if !sys::is_shown(w) || sys::is_minimized(w) {
+                    reveal(&ui);
+                }
+            }),
+            quit,
+        );
+    }
+    #[cfg(target_os = "linux")]
+    app.on_close(quit);
     #[cfg(not(windows))]
     {
-        app.on_close(quit);
         let weak = ui.as_weak();
         sys::on_wake(move || {
             let _ = weak.upgrade_in_event_loop(|ui| reveal(&ui));
@@ -902,7 +999,7 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
                     if keys::on_key(code, event.state == ElementState::Pressed, event.repeat) {
                         return EventResult::PreventDefault;
                     }
-                    if let Some(ch) = keys::ctrl_letter(code) {
+                    if let Some(ch) = keys::shortcut_letter(code) {
                         let text = slint::SharedString::from(ch.to_string());
                         _w.dispatch_event(match event.state {
                             ElementState::Pressed if event.repeat => slint::platform::WindowEvent::KeyPressRepeated { text },
@@ -959,11 +1056,11 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
         })
     });
 
-    // «Как в системе» следит за темой Windows и на ходу. На Linux её отдаёт портал через
+    // «Как в системе» следит за темой Windows и macOS на ходу. На Linux её отдаёт портал через
     // gdbus, запускать его каждые пару секунд не стоит.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let theme_tick = Timer::default();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     theme_tick.start(TimerMode::Repeated, Duration::from_secs(2), || {
         with_ctx(|c| {
             if c.st.borrow().cfg.theme != "system" {
@@ -992,15 +1089,15 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
                 // Snap и восстановление через Win32 обходят состояние кнопки в Slint.
                 #[cfg(windows)]
                 ui.global::<App>().set_maximized(sys::is_maximized(w));
-                if !window_maximized(w) && !w.is_minimized() && !ui.global::<App>().get_mini() {
+                if !ui.global::<App>().get_mini() && !window_maximized(w) && !w.is_minimized() {
                     pl.restored.set(Some(w.size()));
                 }
             }
         });
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let timers = vec![tick, lyric_tick, theme_tick];
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let timers = vec![tick, lyric_tick];
     timers
 }

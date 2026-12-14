@@ -332,7 +332,12 @@ impl Ctx {
                 self.toast("Скрытые блоки снова на главной");
             }
             "update-check" => check_updates_now(&ui),
-            "releases" => sys::open_url(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases")),
+            "releases" => {
+                #[cfg(target_os = "macos")]
+                sys::open_url(&super::shell::latest_release_url());
+                #[cfg(not(target_os = "macos"))]
+                sys::open_url(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"));
+            }
             "donate" => sys::open_url(DONATE_URL),
             "donate-hide" => {
                 app.set_donate_shown(false);

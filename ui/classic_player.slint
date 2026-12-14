@@ -8,7 +8,8 @@ import { ClassicPlayer } from "classic.slint";
 
 // Всегда тёмный, в обеих темах.
 export component ClassicBigPlayer inherits Rectangle {
-    property <length> head: App.is-wave ? 83.2px : 0px;
+    in property <length> top-inset;
+    property <length> head: top-inset + (App.is-wave ? 83.2px : 0px);
     property <length> area: root.height - head - 111.4px;
     property <length> side: max(60px, min(432px, min(area - 74.2px, root.width - 24px)));
     property <length> top: head + max(0px, (area - side - 74.2px) / 2);
@@ -33,7 +34,7 @@ export component ClassicBigPlayer inherits Rectangle {
 
     Rectangle {
         x: 0;
-        y: 0;
+        y: top-inset;
         width: 48px;
         height: 32px;
         background: back-ta.has-hover ? #ffffff14 : transparent;
@@ -45,7 +46,7 @@ export component ClassicBigPlayer inherits Rectangle {
     }
     ClassicLabel {
         x: 60px;
-        y: 0;
+        y: top-inset;
         height: 32px;
         text: App.app-name;
         vertical-alignment: center;
@@ -55,7 +56,7 @@ export component ClassicBigPlayer inherits Rectangle {
     }
 
     if App.is-wave: ClassicLabel {
-        y: 39.2px;
+        y: top-inset + 39.2px;
         width: parent.width;
         text: T.t("Сейчас играет радио").to-uppercase();
         horizontal-alignment: center;
@@ -65,7 +66,7 @@ export component ClassicBigPlayer inherits Rectangle {
         color: #ffffff99;
     }
     if App.is-wave: ClassicLabel {
-        y: 57.6px;
+        y: top-inset + 57.6px;
         width: parent.width;
         text: App.source-title;
         horizontal-alignment: center;

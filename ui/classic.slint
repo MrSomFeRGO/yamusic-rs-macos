@@ -431,8 +431,13 @@ export component ClassicSearchBar inherits Rectangle {
     property <color> ink: over ? #ffffff : Classic.fg;
     property <length> content-w: min(1280px, self.width - 64px);
     out property <bool> focused: field.has-focus;
-    property <int> tick: App.search-focus;
-    changed tick => { field.focus(); }
+    property <bool> focus-requested: App.search-focus && App.classic;
+    changed focus-requested => {
+        if self.focus-requested {
+            field.focus();
+            App.search-focus = false;
+        }
+    }
     height: 48px;
     Rectangle {
         x: (root.width - root.content-w) / 2;
@@ -498,8 +503,8 @@ export component ClassicSuggest inherits Rectangle {
     TouchArea { clicked => { App.search-dismiss(); } }
     flick := Flickable {
         mouse-drag-pan-enabled: false;
-        y: Classic.top;
-        height: parent.height - Classic.top;
+        y: Classic.top - root.y;
+        height: parent.height - self.y;
         content-height: 88px + App.suggest-texts.length * 40px + 20px;
         Rectangle {
             x: (root.width - root.content-w) / 2;
@@ -562,8 +567,8 @@ export component ClassicSuggest inherits Rectangle {
         }
     }
     ScrollBar {
-        y: Classic.top;
-        height: parent.height - Classic.top;
+        y: Classic.top - root.y;
+        height: parent.height - self.y;
         content-y <=> flick.content-y;
         content-height: flick.content-height;
     }
@@ -572,7 +577,6 @@ export component ClassicSuggest inherits Rectangle {
 // Каркас окна: строка заголовка 32, гамбургер 48, меню слева 252 (свёрнутое 48),
 // мини-плеер на всю ширину снизу. Страницы рисует AppWindow поверх области контента.
 export component ClassicShell inherits Rectangle {
-    property <length> pane-w: App.nav-collapsed ? Classic.pane-compact : Classic.pane-wide;
     property <bool> compact: App.nav-collapsed;
     property <bool> back: App.can-back || Classic.page-open;
     property <length> main-h: self.height - Classic.player-h;
@@ -584,7 +588,7 @@ export component ClassicShell inherits Rectangle {
     }
 
     Rectangle {
-        x: pane-w;
+        x: Classic.pane-w;
         y: 0;
         width: parent.width - self.x;
         height: main-h;
@@ -594,36 +598,20 @@ export component ClassicShell inherits Rectangle {
     Rectangle {
         x: 0;
         y: 0;
-        width: pane-w;
+        width: Classic.pane-w;
         height: main-h;
         background: Classic.pane-bg;
         clip: true;
 
         // Строка заголовка: значок 20 или «Назад» в колонке 48 и название 12.
-        if !root.back && Classic.hdr > 0: Image {
+        if !root.back && Classic.hdr > 0 && !Classic.mac-titlebar: Image {
             x: 14px;
             y: 6px;
             width: 20px;
             height: 20px;
             source: Classic.dark ? Icons.logo-mark-dark : Icons.logo-mark;
         }
-        if root.back: Rectangle {
-            x: 0;
-            y: Classic.hdr > 0 ? 0px : 48px;
-            width: Classic.pane-compact;
-            height: Classic.hdr > 0 ? 32px : 40px;
-            background: back-ta.has-hover ? Classic.pane-hover : transparent;
-            Icon {
-                size: 12px;
-                source: CIcons.back;
-                colorize: Classic.pane-fg;
-            }
-            back-ta := TouchArea {
-                mouse-cursor: MouseCursor.pointer;
-                clicked => { App.go-back(); }
-            }
-        }
-        if !compact && Classic.hdr > 0: Text {
+        if !compact && Classic.hdr > 0 && !Classic.mac-titlebar: Text {
             x: 60px;
             y: 0;
             height: 32px;
@@ -654,80 +642,89 @@ export component ClassicShell inherits Rectangle {
             }
         }
 
-        VerticalLayout {
+        Flickable {
             x: 0;
             y: Classic.hdr > 0 ? 92px : root.back ? 96px : 60px;
             width: parent.width;
-            alignment: start;
-            if !App.hide-nav-trends: NavItem {
-                compact: root.compact;
-                icon: CIcons.main;
-                text: T.t("Главное");
-                selected: !Classic.profile-open && (App.page == Page.trends || App.page == Page.landing);
-                clicked => { root.go(Page.trends); }
-            }
-            NavItem {
-                compact: root.compact;
-                icon: CIcons.radio;
-                text: T.t("Радио");
-                selected: !Classic.page-open && App.page == Page.wave;
-                clicked => { root.go(Page.wave); }
-            }
-            if !App.hide-nav-nonmusic: NavItem {
-                compact: root.compact;
-                icon: CIcons.books;
-                text: T.t("Подкасты и книги");
-                selected: !Classic.page-open && App.page == Page.nonmusic;
-                clicked => { root.go(Page.nonmusic); }
-            }
-            Rectangle {
-                height: 80px;
-                if !compact: Text {
-                    x: 10px;
-                    y: 50.4px;
-                    text: T.t("Моя музыка").to-uppercase();
-                    font-family: Classic.font;
-                    font-size: 14px;
-                    font-weight: 600;
-                    color: Classic.pane-fg;
+            height: max(0px, parent.height - 120px - self.y);
+            content-width: self.width;
+            content-height: menu.preferred-height;
+            mouse-drag-pan-enabled: false;
+
+            menu := VerticalLayout {
+                width: parent.width;
+                height: self.preferred-height;
+                alignment: start;
+                if !App.hide-nav-trends: NavItem {
+                    compact: root.compact;
+                    icon: CIcons.main;
+                    text: T.t("Главное");
+                    selected: !Classic.profile-open && (App.page == Page.trends || App.page == Page.landing);
+                    clicked => { root.go(Page.trends); }
                 }
-            }
-            NavItem {
-                compact: root.compact;
-                icon: CIcons.tracks;
-                text: T.t("Треки");
-                selected: !Classic.page-open && App.page == Page.list && App.list-kind == "likes" && Classic.tracks-page;
-                clicked => {
-                    Classic.close-pages();
-                    Classic.tracks-page = true;
-                    App.open-likes();
+                NavItem {
+                    compact: root.compact;
+                    icon: CIcons.radio;
+                    text: T.t("Радио");
+                    selected: !Classic.page-open && App.page == Page.wave;
+                    clicked => { root.go(Page.wave); }
                 }
-            }
-            NavItem {
-                compact: root.compact;
-                icon: CIcons.albums;
-                text: T.t("Альбомы");
-                selected: !Classic.page-open && App.page == Page.collection && Classic.section == "albums";
-                clicked => {
-                    Classic.section = "albums";
-                    root.go(Page.collection);
+                if !App.hide-nav-nonmusic: NavItem {
+                    compact: root.compact;
+                    icon: CIcons.books;
+                    text: T.t("Подкасты и книги");
+                    selected: !Classic.page-open && App.page == Page.nonmusic;
+                    clicked => { root.go(Page.nonmusic); }
                 }
-            }
-            NavItem {
-                compact: root.compact;
-                icon: CIcons.artists;
-                text: T.t("Исполнители");
-                selected: !Classic.page-open && App.page == Page.artists;
-                clicked => { root.go(Page.artists); }
-            }
-            NavItem {
-                compact: root.compact;
-                icon: CIcons.playlists;
-                text: T.t("Плейлисты");
-                selected: !Classic.page-open && App.page == Page.collection && Classic.section == "playlists";
-                clicked => {
-                    Classic.section = "playlists";
-                    root.go(Page.collection);
+                Rectangle {
+                    height: 80px;
+                    if !compact: Text {
+                        x: 10px;
+                        y: 50.4px;
+                        text: T.t("Моя музыка").to-uppercase();
+                        font-family: Classic.font;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Classic.pane-fg;
+                    }
+                }
+                NavItem {
+                    compact: root.compact;
+                    icon: CIcons.tracks;
+                    text: T.t("Треки");
+                    selected: !Classic.page-open && App.page == Page.list && App.list-kind == "likes" && Classic.tracks-page;
+                    clicked => {
+                        Classic.close-pages();
+                        Classic.tracks-page = true;
+                        App.open-likes();
+                    }
+                }
+                NavItem {
+                    compact: root.compact;
+                    icon: CIcons.albums;
+                    text: T.t("Альбомы");
+                    selected: !Classic.page-open && App.page == Page.collection && Classic.section == "albums";
+                    clicked => {
+                        Classic.section = "albums";
+                        root.go(Page.collection);
+                    }
+                }
+                NavItem {
+                    compact: root.compact;
+                    icon: CIcons.artists;
+                    text: T.t("Исполнители");
+                    selected: !Classic.page-open && App.page == Page.artists;
+                    clicked => { root.go(Page.artists); }
+                }
+                NavItem {
+                    compact: root.compact;
+                    icon: CIcons.playlists;
+                    text: T.t("Плейлисты");
+                    selected: !Classic.page-open && App.page == Page.collection && Classic.section == "playlists";
+                    clicked => {
+                        Classic.section = "playlists";
+                        root.go(Page.collection);
+                    }
                 }
             }
         }
@@ -753,6 +750,23 @@ export component ClassicShell inherits Rectangle {
                 Classic.close-pages();
                 Classic.profile-open = true;
             }
+        }
+    }
+
+    if root.back: Rectangle {
+        x: Classic.mac-titlebar ? 84px : 0px;
+        y: Classic.hdr > 0 ? 0px : 48px;
+        width: Classic.pane-compact;
+        height: Classic.hdr > 0 ? 32px : 40px;
+        background: back-ta.has-hover ? Classic.pane-hover : transparent;
+        Icon {
+            size: 12px;
+            source: CIcons.back;
+            colorize: Classic.pane-fg;
+        }
+        back-ta := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { App.go-back(); }
         }
     }
 }

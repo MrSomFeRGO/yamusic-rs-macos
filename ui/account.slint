@@ -624,8 +624,8 @@ export component SettingsPage inherits Rectangle {
                 }
             }
             SettingItem {
-                title: App.linux ? T.t("Запускать вместе с системой") : T.t("Запускать вместе с Windows");
-                desc: App.linux ? T.t("Приложение откроется при входе в систему") : T.t("Приложение откроется в трее, без окна");
+                title: App.macos ? T.t("Запускать при входе") : App.linux ? T.t("Запускать вместе с системой") : T.t("Запускать вместе с Windows");
+                desc: App.macos ? T.t("Приложение откроется в строке меню, без окна") : App.linux ? T.t("Приложение откроется при входе в систему") : T.t("Приложение откроется в трее, без окна");
                 toggle: true;
                 on: App.autostart;
                 clicked => { App.setting("autostart"); }

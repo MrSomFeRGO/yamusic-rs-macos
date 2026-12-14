@@ -21,6 +21,8 @@ const BLUR_SIDE: u32 = 96;
 /// Размытие 50 на шапке шириной около 1350 в пикселях уменьшенной картинки.
 const BLUR_RADIUS: usize = 3;
 
+const FONT_FAMILY: &str = if cfg!(target_os = "macos") { "Helvetica Neue" } else { "Segoe UI" };
+
 thread_local! {
     static FONTS: [OnceCell<Option<skia_safe::Font>>; 2] = const { [OnceCell::new(), OnceCell::new()] };
 }
@@ -28,7 +30,7 @@ thread_local! {
 pub(in crate::gui) fn text_width(text: &str, bold: bool) -> f32 {
     FONTS.with(|f| {
         let font = f[bold as usize].get_or_init(|| {
-            let face = skia_safe::FontMgr::new().match_family_style("Segoe UI", skia_safe::FontStyle::new(
+            let face = skia_safe::FontMgr::new().match_family_style(FONT_FAMILY, skia_safe::FontStyle::new(
                 if bold { skia_safe::font_style::Weight::SEMI_BOLD } else { skia_safe::font_style::Weight::NORMAL },
                 skia_safe::font_style::Width::NORMAL,
                 skia_safe::font_style::Slant::Upright,

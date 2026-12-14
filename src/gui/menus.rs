@@ -309,7 +309,7 @@ impl Ctx {
         self.ui().global::<App>().set_menu_width(width);
     }
 
-    /// Скопировать выделенный текст: Ctrl+C тексту, у которого фокус.
+    /// Скопировать выделенный текст: в событиях Slint и Ctrl+C, и Cmd+C используют Key::Control.
     fn copy_selection(&self) {
         use slint::platform::{Key, WindowEvent};
         let ui = self.ui();

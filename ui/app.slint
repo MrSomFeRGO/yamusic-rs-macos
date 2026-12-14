@@ -110,7 +110,8 @@ export component AppWindow inherits Window {
     changed shown-page => { if App.classic { Classic.close-pages(); } }
     changed shown-list => { if App.classic { Classic.close-pages(); } }
     property <length> pad: 8px;
-    property <length> top: 32px;
+    property <length> top: App.native-fullscreen ? 0px : 32px;
+    property <bool> caption-mini: !App.classic && !(App.macos && App.fullscreen);
     // 204 или 72 в свёрнутом виде, переход 150 мс, как у оригинала.
     property <length> navbar-w: App.nav-collapsed ? 72px : 204px;
     animate navbar-w { duration: App.motion ? 150ms : 0ms; easing: ease-in-out; }
@@ -120,15 +121,13 @@ export component AppWindow inherits Window {
     property <length> bar-y: root.height - pad-r - bar-h;
     property <length> sound-bottom: App.classic ? root.height - Classic.player-h - 8px
         : bar-h > 0 ? bar-y - gap - 16px : root.height - 16px;
-    // Классический интерфейс: меню 252 (свёрнутое 48), под заголовком 32 строка поиска 48.
-    property <length> classic-pane: App.nav-collapsed ? Classic.pane-compact : Classic.pane-wide;
     // Страницы с шапкой начинаются от верха окна, строка поиска лежит поверх них.
     property <bool> classic-header: App.page == Page.list || App.page == Page.artist || App.page == Page.chart;
     property <bool> classic-over: App.classic && (App.fullscreen
         || (classic-header && !Classic.page-open && !(App.page == Page.list && classic-plain)));
     // Списки без шапки: те же, что в ClassicList.
     property <bool> classic-plain: (Classic.tracks-page && App.list-kind == "likes") || App.list-kind == "plain" || App.list-kind == "dislikes" || App.list-kind == "artist";
-    property <length> classic-top: classic-header ? 0px : Classic.top;
+    property <length> classic-top: classic-header ? (Classic.mac-titlebar ? top : 0px) : Classic.top;
 
     // Фон «Моей волны»: 16 ступеней палитры трека справа налево, как у оригинала.
     // На паузе все ступени чёрные: сплошная заливка вместо градиента на всё окно.
@@ -150,17 +149,17 @@ export component AppWindow inherits Window {
 
     if !App.classic: Navbar {
         x: pad;
-        y: top - 16px;
+        y: Classic.mac-titlebar ? top : max(0px, top - 16px);
         width: navbar-w;
         height: parent.height - self.y - pad-r;
     }
 
     content := Rectangle {
-        x: App.classic ? classic-pane : pad + navbar-w + gap;
-        y: App.classic ? classic-top : new-vibe ? 20px : top;
+        x: App.classic ? Classic.pane-w : pad + navbar-w + gap;
+        y: App.classic ? classic-top : new-vibe && !Classic.mac-titlebar ? min(top, 20px) : top;
         width: parent.width - self.x - (App.classic ? 0 : pad-r);
         height: App.classic ? parent.height - self.y - Classic.player-h
-            : new-vibe ? parent.height - 20px : parent.height - top - pad-r - (bar-h > 0 ? bar-h + gap : 0px);
+            : new-vibe ? parent.height - self.y : parent.height - top - pad-r - (bar-h > 0 ? bar-h + gap : 0px);
         border-radius: new-vibe || App.classic ? 0 : Theme.radius-size-xl;
         border-width: new-vibe || App.classic ? 0 : 1px;
         border-color: Theme.outline-color-primary-disabled;
@@ -217,38 +216,38 @@ export component AppWindow inherits Window {
     }
 
     if App.classic && Classic.profile-open: ClassicProfile {
-        x: classic-pane;
+        x: Classic.pane-w;
         y: Classic.top;
         width: parent.width - self.x;
         height: parent.height - self.y - Classic.player-h;
     }
     if App.classic && App.shortcuts-open: ClassicHotkeys {
-        x: classic-pane;
+        x: Classic.pane-w;
         y: Classic.top;
         width: parent.width - self.x;
         height: parent.height - self.y - Classic.player-h;
     }
     if App.classic && Classic.queue-open: ClassicQueue {
-        x: classic-pane;
+        x: Classic.pane-w;
         y: Classic.top;
         width: parent.width - self.x;
         height: parent.height - self.y - Classic.player-h;
     }
     if App.classic && App.suggest-open: ClassicSuggest {
-        x: classic-pane;
-        y: 0;
+        x: Classic.pane-w;
+        y: Classic.mac-titlebar ? Classic.hdr : 0px;
         width: parent.width - self.x;
         height: parent.height - self.y - Classic.player-h;
     }
     if App.classic && Classic.page-open && classic-header: Rectangle {
-        x: classic-pane;
-        y: 0;
+        x: Classic.pane-w;
+        y: Classic.mac-titlebar ? Classic.hdr : 0px;
         width: parent.width - self.x;
-        height: Classic.top;
+        height: Classic.top - self.y;
         background: Classic.page-bg;
     }
     if App.classic: ClassicSearchBar {
-        x: classic-pane;
+        x: Classic.pane-w;
         y: Classic.hdr;
         width: parent.width - self.x;
         over: classic-over && !App.fullscreen && !App.suggest-open;
@@ -328,14 +327,22 @@ export component AppWindow inherits Window {
         height: bar-h;
     }
 
+    if new-vibe && Classic.mac-titlebar && !App.fullscreen && !App.logged-out: Rectangle {
+        x: 0;
+        y: 0;
+        width: 112px;
+        height: 48px;
+        background: @radial-gradient(ellipse 72px 32px at 40px 16px, #00000029 0%, #00000022 50%, transparent 100%);
+    }
+
     if App.fullscreen: Fade {
         x: 0;
         y: 0;
         width: parent.width;
         height: parent.height;
-        rise: 48px;
-        if App.classic: ClassicBigPlayer { }
-        if !App.classic: FullscreenPlayer { }
+        rise: App.macos ? 0px : 48px;
+        if App.classic: ClassicBigPlayer { top-inset: Classic.mac-titlebar ? top : 0px; }
+        if !App.classic: FullscreenPlayer { top-inset: Classic.mac-titlebar ? top : 0px; }
     }
 
     // Панель открывается над плеером и растёт вверх при включении эквалайзера.
@@ -473,11 +480,11 @@ export component AppWindow inherits Window {
     }
 
     // Перетаскивание окна за полосу заголовка.
-    if own-frame: TouchArea {
-        x: App.classic && (App.can-back || App.fullscreen || Classic.page-open) ? Classic.pane-compact : App.fullscreen || App.classic ? 0px : content.x;
+    if own-frame || Classic.mac-titlebar: TouchArea {
+        x: Classic.mac-titlebar ? (App.classic && !App.fullscreen && (App.can-back || Classic.page-open) ? 132px : 84px) : App.classic && (App.can-back || App.fullscreen || Classic.page-open) ? Classic.pane-compact : App.fullscreen || App.classic ? 0px : content.x;
         y: 0;
-        width: parent.width - self.x - 4 * 46px;
-        height: new-vibe && !App.fullscreen ? 20px : top;
+        width: parent.width - self.x - (Classic.mac-titlebar ? 46px : 4 * 46px);
+        height: !Classic.mac-titlebar && new-vibe && !App.fullscreen ? 20px : top;
         // Системное перетаскивание забирает отпускание кнопки, поэтому начинается только после сдвига.
         property <bool> dragging;
         moved => {
@@ -491,15 +498,15 @@ export component AppWindow inherits Window {
     }
 
     if own-frame: HorizontalLayout {
-        x: parent.width - (App.classic ? 3 : 4) * 46px;
+        x: parent.width - (caption-mini ? 4 : 3) * 46px;
         y: 0;
         height: 32px;
-        if !App.classic: CaptionButton { kind: 3; clicked => { App.toggle-mini(); } }
+        if caption-mini: CaptionButton { kind: 3; clicked => { App.toggle-mini(); } }
         CaptionButton { kind: 0; over: classic-over; clicked => { App.minimize(); } }
         CaptionButton { kind: 1; over: classic-over; maximized: App.maximized; clicked => { App.toggle-maximize(); } }
         CaptionButton { kind: 2; over: classic-over; clicked => { App.close(); } }
     }
-    if !own-frame && !App.classic: CaptionButton {
+    if !own-frame && (!App.classic || Classic.mac-titlebar) && !(App.macos && (App.fullscreen || App.native-fullscreen)): CaptionButton {
         x: parent.width - 46px;
         y: 0;
         kind: 3;

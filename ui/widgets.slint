@@ -2,6 +2,7 @@
 
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
+import { Classic } from "classic_state.slint";
 
 // Картинки задаёт Rust при запуске из спрайта официального приложения.
 export global Icons {
@@ -371,7 +372,7 @@ export component TipLayer inherits Rectangle {
             text: root.shown;
             overflow: elide;
             vertical-alignment: center;
-            font-family: App.classic ? "Segoe UI" : "YS Text";
+            font-family: App.classic ? Classic.font : "YS Text";
             font-size: App.classic ? 12px : Theme.font-size-label-s;
             font-weight: App.classic ? 400 : 500;
             color: App.classic ? (Theme.dark ? #ffffff : #000000) : Theme.controls-color-primary-text-enabled-variant;
@@ -467,7 +468,7 @@ export component Cover inherits Rectangle {
     }
 }
 
-// Поле ввода: Ctrl+A/C/V/X/Z работают и на русской раскладке.
+// Поле ввода: Ctrl (Cmd на macOS) + A/C/V/X/Z работают и на русской раскладке.
 export component Field inherits TextInput {
     selection-background-color: #5c8ff566;
     selection-foreground-color: self.color;

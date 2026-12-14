@@ -27,7 +27,7 @@ use crate::platform::{sys, PlatformHandles};
 use yamusic_core::player::{Cmd, Loudness, Player};
 use covers::{CoverModel, Images};
 use modals::music_dir;
-use shell::{apply_mode, load_assets, load_id_icons, notifier, Places, retry_assets, reveal, save_places, set_icons, start_updates};
+use shell::{apply_mode, load_assets, load_id_icons, notifier, Places, retry_assets, reveal, set_icons, start_updates};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use state::State;
 use std::cell::{Cell, RefCell};
@@ -39,6 +39,7 @@ struct Ctx {
     /// Лёгкий режим работы: без анимаций, кэши меньше.
     lite: Cell<bool>,
     player: Player,
+    places: Rc<Places>,
     platform: PlatformHandles,
     images: Images,
     tracks: Rc<VecModel<TrackItem>>,
@@ -196,7 +197,7 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
     let tracks = Rc::new(VecModel::<TrackItem>::default());
     let app = ui.global::<App>();
     app.set_tracks(ModelRc::from(tracks.clone()));
-    app.set_version(env!("CARGO_PKG_VERSION").into());
+    app.set_version(crate::platform::update::APP_VERSION.into());
     app.set_donate_shown(cfg.donate_hidden != env!("CARGO_PKG_VERSION"));
     app.set_app_name(env!("APP_NAME").into());
     app.set_repository(env!("CARGO_PKG_REPOSITORY").into());
@@ -216,10 +217,11 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
     app.set_discord_on(cfg.discord_enabled);
     app.set_autostart(sys::autostart_enabled());
     app.set_check_updates(cfg.check_updates);
-    app.set_update_install_supported(cfg!(windows));
+    app.set_update_install_supported(cfg!(any(windows, target_os = "macos")));
     app.set_update_notify_only(cfg.update_notify_only);
     app.set_allow_explicit(cfg.allow_explicit);
     app.set_linux(cfg!(target_os = "linux"));
+    app.set_macos(cfg!(target_os = "macos"));
     app.set_translations(crate::i18n::available());
     app.set_download_dir(music_dir(&cfg).display().to_string().into());
     app.set_download_flac(cfg.download_flac);
@@ -248,6 +250,7 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
         ui: ui.as_weak(),
         lite: Cell::new(lite),
         player: player.clone(),
+        places: places.clone(),
         platform,
         images: Images::new(lite),
         tracks,
@@ -280,10 +283,11 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
     if !start_hidden {
         reveal(&ui);
     }
+    #[cfg(target_os = "macos")]
+    if start_hidden || ui.window().is_visible() {
+        slint::Timer::single_shot(std::time::Duration::ZERO, crate::platform::update::cleanup);
+    }
     slint::run_event_loop_until_quit()?;
-    player.leave();
-    save_places(&ui, &places);
-    sys::cleanup();
     // Фоновые потоки (аудио, сеть, обложки) не ждём: иначе процесс может остаться
     // без окна и держать мьютекс, и следующий запуск молча закроется.
     std::process::exit(0)

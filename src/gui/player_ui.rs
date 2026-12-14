@@ -100,8 +100,11 @@ impl Ctx {
         if let Status::Failed(e) = &s.status {
             // Токен отозван или истёк — обратно на экран входа.
             if self.st.borrow().net.is_none() && e.contains("токен") && !app.get_logged_out() {
-                self.st.borrow_mut().cfg.forget_token();
-                self.st.borrow().cfg.save();
+                {
+                    let mut st = self.st.borrow_mut();
+                    st.cfg.forget_token();
+                    st.cfg.save();
+                }
                 self.login_start();
             } else if app.get_toast().is_empty() && !app.get_logged_out() {
                 self.toast(e.clone());
@@ -421,7 +424,8 @@ impl Ctx {
         }
         app.set_quality(c.quality as i32);
         yamusic_core::api::QUALITY.store(c.quality, std::sync::atomic::Ordering::Relaxed);
-        c.save();
+        drop(st);
+        self.st.borrow_mut().cfg.save();
     }
 
 
@@ -612,7 +616,7 @@ pub(super) fn bind(app: &App, player: &Player) {
             c.st.borrow_mut().cfg.volume = v;
         });
         // На диск — когда громкость перестанет меняться, а не на каждый такой шаг.
-        VOLUME_SAVE.with(|t| t.start(TimerMode::SingleShot, Duration::from_millis(500), || with_ctx(|c| c.st.borrow().cfg.save())));
+        VOLUME_SAVE.with(|t| t.start(TimerMode::SingleShot, Duration::from_millis(500), || with_ctx(|c| c.st.borrow_mut().cfg.save())));
     });
     app.on_format_time(|s| if yamusic_core::api::CLASSIC.load(std::sync::atomic::Ordering::Relaxed) { super::classic::m_ss(s as u64) } else { mmss(s) }.into());
     app.on_jump_queue(|i| with_ctx(|c| c.player.send(Cmd::Jump(i.max(0) as usize))));

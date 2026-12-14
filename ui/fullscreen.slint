@@ -512,7 +512,9 @@ component SyncLyrics inherits Rectangle {
 export component FullscreenPlayer inherits Rectangle {
     background: App.tint;
     property <bool> side: App.fs-mode != 0;
-    property <length> py: (self.height - 510px) / 2;
+    in property <length> top-inset;
+    property <length> player-h: self.height - top-inset;
+    property <length> py: top-inset + (player-h - 510px) / 2;
 
     FocusScope {
         init => { self.focus(); }
@@ -600,16 +602,16 @@ export component FullscreenPlayer inherits Rectangle {
     // Текст песни справа от обложки, как SyncLyrics оригинала.
     if App.fs-mode == 2: SyncLyrics {
         x: root.width / 2 - 44px;
-        y: 0;
+        y: top-inset;
         width: root.width / 2;
-        height: root.height * 0.91;
-        window-height: root.height;
+        height: player-h * 0.91;
+        window-height: player-h;
         window-width: root.width;
     }
 
     Rectangle {
         x: root.width - 93px;
-        y: 45px;
+        y: top-inset + 45px;
         width: 48px;
         height: 48px;
         border-radius: 24px;

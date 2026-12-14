@@ -40,16 +40,29 @@ fn main() -> Result<(), slint::PlatformError> {
         platform::sys::wake_existing();
         return Ok(());
     }
-    // Skia без видеокарты: память не зависит от драйвера (с OpenGL или D3D окно занимает
-    // в 2–3 раза больше). Режим работы («Плавный» или «Лёгкий») меняет только анимации
-    // и кэши и переключается на лету (gui::apply_mode).
-    slint::BackendSelector::new().backend_name("winit".into()).renderer_name("skia-software".into()).select()?;
+    select_renderer()?;
     // По app_id (Wayland) и WM_CLASS (X11) окружение находит .desktop и значок.
     #[cfg(target_os = "linux")]
     slint::set_xdg_app_id("yamusic-rs")?;
+    #[cfg(not(target_os = "macos"))]
     platform::update::cleanup();
     platform::sys::refresh_autostart();
     // Без трея на Linux спрятанное окно было бы не вернуть.
-    let start_hidden = cfg!(windows) && std::env::args().any(|a| a == "--tray");
+    let start_hidden = cfg!(any(windows, target_os = "macos")) && std::env::args().any(|a| a == "--tray");
     gui::run(start_hidden)
+}
+
+/// Программная Skia по умолчанию экономит память.
+fn select_renderer() -> Result<(), slint::PlatformError> {
+    let backend = |name: &str| slint::BackendSelector::new().backend_name("winit".into()).renderer_name(name.into());
+    #[cfg(target_os = "macos")]
+    if let Ok(renderer) = std::env::var("YAMUSIC_RENDERER") {
+        let selector = backend(&renderer);
+        return if renderer == "skia" {
+            selector.require_metal().select()
+        } else {
+            selector.select()
+        };
+    }
+    backend("skia-software").select()
 }

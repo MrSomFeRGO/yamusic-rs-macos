@@ -1,81 +1,10 @@
 // Общее для страниц классического интерфейса: размеры, цвета и кнопки из разметки 4.54.
 
-import { Theme } from "theme.slint";
 import { Icon, Label } from "widgets.slint";
 import { App } from "state.slint";
+import { Classic } from "classic_state.slint";
 
-export global Classic {
-    // Раздел «Моей музыки» на странице коллекции: albums или playlists.
-    in-out property <string> section: "albums";
-
-    out property <bool> dark: Theme.dark;
-    out property <string> font: "Segoe UI";
-    out property <color> page-bg: dark ? #181818 : #ffffff;
-    out property <color> fg: dark ? #ffffff : #222222;
-    out property <color> sub: dark ? #ffffff99 : #777777;
-    out property <color> separator: dark ? #ffffff4c : #e5e5e5;
-    // У оригинала панель — акрил с оттенком SideBarBackgroundColor; без размытия берём цвет, как он выглядит поверх окна.
-    out property <color> pane-bg: dark ? #1a1a1a : #eef0f1;
-    out property <color> pane-fg: dark ? #ffffffcd : #222222;
-    out property <color> pane-sub: #777777;
-    out property <color> pane-hover: dark ? #333333 : #77777714;
-    out property <color> player-bg: dark ? #222222 : #f2f2f2;
-    out property <color> player-fg: dark ? #ffffff : #222222;
-    out property <color> rail: dark ? #ffffff14 : #00000014;
-    out property <color> gray: #888888;
-    out property <color> row-hover: dark ? #2b2b2b : #eeeeee82;
-    out property <color> row-current: dark ? #313131cc : #eeeeee99;
-    out property <color> header-fg: dark ? #999999 : #a9a9a9;
-    out property <color> button-hover: dark ? #ffffff14 : #eeeeee;
-    out property <color> toggle-on: dark ? #ffffff12 : #4b4b4b22;
-    out property <color> placeholder: dark ? #323232 : #e5e5e5;
-    out property <color> accent: #ffcc00;
-    out property <color> liked: #ff3333;
-    out property <color> accent-button: #ffdb4d;
-    out property <color> accent-hover: #ffd633;
-    out property <color> indicator: #0078d7;
-    out property <color> button-fg: dark ? #ffffffcd : #222222;
-    out property <color> button-press: dark ? #ffffff0f : #0000000f;
-    out property <color> command-hover: dark ? #ffffff0a : #0000000a;
-    out property <color> round-border: dark ? #e5e5e533 : #e5e5e5;
-    out property <color> round-border-hover: dark ? #e5e5e582 : #c4c4c4;
-    // PopupsBackgroundColor: меню и всплывающие окна.
-    out property <color> popup-bg: dark ? #212121 : #f2f2f2;
-    out property <color> popup-border: dark ? #00000066 : #00000021;
-    out property <color> popup-hover: dark ? #ffffff1a : #00000014;
-
-    out property <length> pane-wide: 252px;
-    out property <length> pane-compact: 48px;
-    out property <length> player-h: 58px;
-    // Строка заголовка 32 (без системной рамки) и строка поиска 48.
-    out property <length> hdr: !App.system-frame || App.mini ? 32px : 0px;
-    out property <length> top: hdr + 48px;
-    out property <length> page-pad: 32px;
-    public pure function page-w(width: length) -> length {
-        return min(1280px, width - 2 * page-pad);
-    }
-
-    // «Треки» из меню: «Мне нравится» без шапки плейлиста.
-    in-out property <bool> tracks-page;
-    in-out property <bool> queue-open;
-    in-out property <bool> profile-open;
-    in-out property <bool> volume-open;
-    in-out property <bool> combo-open;
-    in-out property <length> combo-x;
-    in-out property <length> combo-y;
-    in-out property <length> combo-w;
-    in-out property <[string]> combo-options;
-    in-out property <int> combo-selected;
-    in-out property <string> combo-id;
-    // Страницы поверх текущей: очередь, профиль, горячие клавиши.
-    out property <bool> page-open: queue-open || profile-open || (App.classic && App.shortcuts-open);
-    public function close-pages() {
-        queue-open = false;
-        profile-open = false;
-        combo-open = false;
-        App.shortcuts-open = false;
-    }
-}
+export { Classic } from "classic_state.slint";
 
 // Тонкие значки классического интерфейса, свои.
 export global CIcons {
