@@ -188,13 +188,6 @@ pub fn minimize(w: &slint::Window) {
     }
 }
 
-/// Скрыть окно без закрытия.
-pub fn hide(w: &slint::Window) {
-    if let Some(w) = window(w) {
-        w.orderOut(None);
-    }
-}
-
 pub fn is_shown(w: &slint::Window) -> bool {
     window(w).is_some_and(|w| w.isVisible())
 }

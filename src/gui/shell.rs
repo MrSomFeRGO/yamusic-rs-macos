@@ -930,7 +930,10 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
         let weak = ui.as_weak();
         app.on_close(move || {
             if let Some(ui) = weak.upgrade() {
-                sys::hide(ui.window());
+                // Slint сбрасывает состояние рендера для следующего show().
+                if let Err(e) = ui.hide() {
+                    log(format!("окно не скрылось: {e}"));
+                }
             }
         });
         sys::bind_application(
@@ -954,7 +957,7 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
         });
     }
     install_media(ui, player);
-    // Alt+F4 и закрытие из панели задач: Slint сам только прячет окно, а процесс остаётся жить.
+    // Системное закрытие использует тот же обработчик, что и кнопка в интерфейсе.
     let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
         if let Some(ui) = weak.upgrade() {
