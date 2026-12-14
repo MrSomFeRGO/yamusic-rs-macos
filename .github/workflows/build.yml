@@ -18,7 +18,8 @@ jobs:
   macos:
     runs-on: macos-latest
     env:
-      # secrets нельзя использовать в if, поэтому вычисляем флаг здесь.
+      # secrets нельзя использовать в if, поэтому вычисляем флаги здесь.
+      BUILD_UNIVERSAL: ${{ startsWith(github.ref, 'refs/tags/macos-v') || github.event_name == 'workflow_dispatch' }}
       HAS_SIGN_CERT: ${{ secrets.SIGN_CERT_P12 != '' && secrets.SIGN_IDENTITY != '' }}
     steps:
       - uses: actions/checkout@v7
@@ -50,36 +51,42 @@ jobs:
       # Опционально: импорт сертификата подписи из секретов. Если SIGN_CERT_P12 или
       # SIGN_IDENTITY пусты, шаг пропускается, и tools/macos.sh подпишет ad-hoc.
       - name: Импорт сертификата подписи
-        if: env.HAS_SIGN_CERT == 'true'
+        if: env.BUILD_UNIVERSAL == 'true' && env.HAS_SIGN_CERT == 'true'
         env:
           SIGN_CERT_P12: ${{ secrets.SIGN_CERT_P12 }}
           SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
         run: |
+          KEYCHAIN_PASS="ci-build-keychain"
           printf '%s' "$SIGN_CERT_P12" | base64 --decode > "$RUNNER_TEMP/sign.p12"
-          security create-keychain -p "" build.keychain-db
-          security unlock-keychain -p "" build.keychain-db
-          security import "$RUNNER_TEMP/sign.p12" -k build.keychain-db -P "$SIGN_CERT_PASSWORD" -A
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" build.keychain-db
+          security create-keychain -p "$KEYCHAIN_PASS" build.keychain-db
+          security set-keychain-settings -lut 21600 build.keychain-db
+          security unlock-keychain -p "$KEYCHAIN_PASS" build.keychain-db
+          security import "$RUNNER_TEMP/sign.p12" -k build.keychain-db -P "$SIGN_CERT_PASSWORD" -A -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" build.keychain-db
           security list-keychains -d user -s build.keychain-db $(security list-keychains -d user | tr -d ' "')
           rm -f "$RUNNER_TEMP/sign.p12"
 
       # Скрипт сам делает .app, .dmg и ZIP для автообновления (ditto с
       # --sequesterRsrc --keepParent): перепаковывать ZIP ещё раз не нужно.
       - name: Universal .app, .dmg и ZIP
+        if: env.BUILD_UNIVERSAL == 'true'
         env:
           SIGN_IDENTITY: ${{ env.HAS_SIGN_CERT == 'true' && secrets.SIGN_IDENTITY || '' }}
         run: ./tools/macos.sh --universal
 
       - name: SHA-256
+        if: env.BUILD_UNIVERSAL == 'true'
         run: shasum -a 256 target/macos/yamusic-rs-universal.dmg target/macos/yamusic-rs-macos-universal.zip
 
       # По файлу на артефакт: без zip каждый скачивается как есть.
       - uses: actions/upload-artifact@v7
+        if: env.BUILD_UNIVERSAL == 'true'
         with:
           name: yamusic-rs-universal.dmg
           path: target/macos/yamusic-rs-universal.dmg
           archive: false
       - uses: actions/upload-artifact@v7
+        if: env.BUILD_UNIVERSAL == 'true'
         with:
           name: yamusic-rs-macos-universal.zip
           path: target/macos/yamusic-rs-macos-universal.zip
@@ -87,7 +94,7 @@ jobs:
 
       # Чистим временный keychain даже при падении сборки или подписи.
       - name: Удалить временный keychain
-        if: always()
+        if: always() && env.BUILD_UNIVERSAL == 'true' && env.HAS_SIGN_CERT == 'true'
         run: |
           keychain="$HOME/Library/Keychains/build.keychain-db"
           if [ -f "$keychain" ]; then
