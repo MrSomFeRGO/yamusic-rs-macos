@@ -13,20 +13,21 @@ pub const CROSSFADE_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
-    /// Токен OAuth в памяти. На диске лежит только зашифрованным (`token_sealed`).
+    /// Токен OAuth в памяти.
     #[serde(skip)]
     pub token: Option<String>,
     #[serde(skip)]
     pub refresh_token: Option<String>,
-    /// Токены под DPAPI или в связке ключей Linux (src/secret.rs).
+    /// Токены под DPAPI или ссылки на связку ключей Linux.
     #[serde(skip_serializing_if = "Option::is_none")]
     token_sealed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh_sealed: Option<String>,
-    /// Токен открытым текстом: старый формат или Linux без связки ключей. Как только спрятать есть
-    /// куда, при запуске переносится туда.
+    /// Токены открытым текстом, если системное хранилище недоступно.
     #[serde(rename = "token", skip_serializing_if = "Option::is_none")]
     token_plain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_plain: Option<String>,
     /// Unix-время, когда токен истечёт.
     pub token_expires: Option<u64>,
     pub volume: f32,
@@ -52,7 +53,7 @@ pub struct Config {
     pub mode: String,
     /// modern — как десктопное приложение, classic — как старое приложение из Microsoft Store.
     pub skin: String,
-    /// Рамка оконного окружения: на Linux — как у KDE, на Windows — стандартное окно. Иначе своя.
+    /// Системная рамка окна. По умолчанию включена на macOS.
     pub system_frame: bool,
     /// Куда скачивать треки. Пусто — Музыка\Яндекс Музыка.
     pub download_dir: String,
@@ -104,6 +105,7 @@ impl Default for Config {
             token_sealed: None,
             refresh_sealed: None,
             token_plain: None,
+            refresh_plain: None,
             token_expires: None,
             volume: 0.6,
             discord_enabled: true,
@@ -122,7 +124,7 @@ impl Default for Config {
             hide_nav_nonmusic: false,
             mode: "smooth".into(),
             skin: "modern".into(),
-            system_frame: false,
+            system_frame: cfg!(target_os = "macos"),
             download_dir: String::new(),
             download_flac: false,
             log_volume: false,
@@ -223,29 +225,36 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let path = dir().join("config.json");
+        Self::load_from(&dir(), secrets())
+    }
+
+    fn load_from(dir: &Path, sec: Secrets) -> Self {
+        let path = dir.join("config.json");
         let mut c = match std::fs::read_to_string(&path) {
             Ok(s) => Self::parse(&s).unwrap_or_else(|| {
                 // Испорченный файл не затираем молча: копия остаётся рядом.
-                let _ = std::fs::copy(&path, dir().join("config.json.bad"));
+                let _ = write_private(&dir.join("config.json.bad"), s.as_bytes());
                 let (c, bad) = Self::parse_by_field(&s);
                 log(format!("config.json не читается целиком, сброшены: {}; копия в config.json.bad", bad.join(", ")));
                 c
             }),
             Err(_) => Config::default(),
         };
-        let sec = secrets();
         c.token = c.token_sealed.as_deref().and_then(sec.open);
         c.refresh_token = c.refresh_sealed.as_deref().and_then(sec.open);
         if c.token.is_none() && c.token_sealed.is_some() {
             log("сохранённый токен не прочитался (другая учётная запись, связка ключей заперта или в ней нет записи?) — нужно войти заново");
         }
-        if let Some(plain) = c.token_plain.clone().filter(|t| !t.trim().is_empty()) {
-            if c.token.is_none() {
-                c.token = Some(plain.trim().to_string());
+        let mut has_plain = false;
+        for (token, plain) in [(&mut c.token, &c.token_plain), (&mut c.refresh_token, &c.refresh_plain)] {
+            if let Some(plain) = plain.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                token.get_or_insert_with(|| plain.to_owned());
+                has_plain = true;
             }
-            // Открытый токен с диска убираем сразу.
-            c.save();
+        }
+        if has_plain {
+            // Переносим токены в системное хранилище, если оно доступно.
+            c.save_to(dir, sec);
         }
         c
     }
@@ -274,25 +283,31 @@ impl Config {
         (c, bad)
     }
 
-    pub fn save(&self) {
-        let _ = std::fs::create_dir_all(dir());
+    pub fn save(&mut self) {
+        self.save_to(&dir(), secrets());
+    }
+
+    fn save_to(&mut self, dir: &Path, sec: Secrets) {
+        let _ = std::fs::create_dir_all(dir);
         let mut disk = self.clone();
         // Токен не прочитался (связка ключей заперта) — запись о нём не трогаем, иначе после
         // разблокировки входить придётся заново. Стирают её только forget_token и forget_refresh.
-        let sec = secrets();
-        if let Some(t) = &self.token {
-            disk.token_sealed = (sec.seal)("token", t);
+        for (name, value, slot) in [
+            ("token", &self.token, &mut disk.token_sealed),
+            ("refresh", &self.refresh_token, &mut disk.refresh_sealed),
+        ] {
+            if let Some(value) = value {
+                *slot = (sec.seal)(name, value);
+            }
         }
-        if let Some(t) = &self.refresh_token {
-            disk.refresh_sealed = (sec.seal)("refresh", t);
-        }
-        // Спрятать некуда (Linux без связки ключей) — открытым текстом, в файле только для владельца.
         disk.token_plain = if disk.token_sealed.is_none() { self.token.clone() } else { None };
+        disk.refresh_plain = if disk.refresh_sealed.is_none() { self.refresh_token.clone() } else { None };
         if let Ok(s) = serde_json::to_string_pretty(&disk) {
-            let path = dir().join("config.json");
-            let tmp = dir().join("config.json.tmp");
-            if write_private(&tmp, s.as_bytes()).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+            let path = dir.join("config.json");
+            let tmp = dir.join("config.json.tmp");
+            if write_private(&tmp, s.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                self.token_sealed = disk.token_sealed;
+                self.refresh_sealed = disk.refresh_sealed;
             }
         }
     }
@@ -311,8 +326,7 @@ impl Config {
     }
 }
 
-/// На Linux без связки ключей токен лежит открытым текстом, поэтому файл сразу создаётся
-/// только для владельца, а не получает права после записи.
+/// На Unix файл с токенами сразу создаётся с правами только для владельца.
 fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
@@ -383,4 +397,36 @@ fn bad_value_resets_only_itself() {
     assert_eq!(c.crossfade_secs, 6);
     assert_eq!(c.volume, Config::default().volume);
     assert_eq!(c.eq_gains, Config::default().eq_gains);
+}
+
+#[cfg(test)]
+#[test]
+fn plaintext_tokens_roundtrip_without_secret_store() {
+    let dir = std::env::temp_dir().join(format!("yamusic-config-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.json");
+    let mut config = Config {
+        token: Some("access-test".into()),
+        refresh_token: Some("refresh-test".into()),
+        token_sealed: Some("keychain:token".into()),
+        refresh_sealed: Some("keychain:refresh".into()),
+        ..Config::default()
+    };
+    config.save_to(&dir, Secrets::noop());
+
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["token"], "access-test");
+    assert_eq!(json["refresh_plain"], "refresh-test");
+    assert!(json.get("token_sealed").is_none());
+    assert!(json.get("refresh_sealed").is_none());
+
+    let loaded = Config::load_from(&dir, Secrets::noop());
+    assert_eq!(loaded.token, config.token);
+    assert_eq!(loaded.refresh_token, config.refresh_token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

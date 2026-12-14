@@ -20,18 +20,25 @@ pub struct AppInfo<'a> {
     pub repository: &'a str,
 }
 
+impl<'a> AppInfo<'a> {
+    pub fn release_repository(self) -> &'a str {
+        if cfg!(target_os = "macos") { "https://github.com/MrSomFeRGO/yamusic-rs-macos" } else { self.repository }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
     /// Страница релиза на GitHub (или ссылка на APK для Android).
     pub page: String,
-    /// Exe: адрес, размер и SHA-256. Нет — обновить можно только руками.
+    /// Exe на Windows или ZIP на macOS: адрес, размер и SHA-256.
     pub exe: Option<(String, u64, String)>,
 }
 
 /// Страница GitHub Release с изменениями в новой версии.
 pub fn changes_url(app: AppInfo<'_>, version: &str) -> String {
-    format!("{}/releases/tag/v{version}", app.repository)
+    let prefix = if cfg!(target_os = "macos") { "macos-v" } else { "v" };
+    format!("{}/releases/tag/{prefix}{version}", app.release_repository())
 }
 
 /// HTTP-клиент с обязательным для GitHub API заголовком User-Agent.
@@ -45,9 +52,30 @@ pub fn http_client(app: AppInfo<'_>) -> Result<reqwest::blocking::Client, String
 }
 
 /// «v1.2.3» / «1.2.3» → (1, 2, 3). Пре-релизы (`/releases/latest` их и так не отдаёт) не нужны.
+#[cfg(any(not(target_os = "macos"), test))]
 fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
     let mut it = s.trim().trim_start_matches('v').split(['.', '-']).map(|p| p.parse::<u32>());
     Some((it.next()?.ok()?, it.next()?.ok()?, it.next().unwrap_or(Ok(0)).ok()?))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_version(s: &str) -> Option<(u32, u32, u32, u32)> {
+    let number = |s: &str| {
+        if s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<u32>().ok() } else { None }
+    };
+    let (version, rev) = match s.split_once('-') {
+        Some((version, rev)) => (version, number(rev)?),
+        None => (s, 0),
+    };
+    let mut parts = version.splitn(3, '.');
+    Some((number(parts.next()?)?, number(parts.next()?)?, number(parts.next()?)?, rev))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_update<'a>(tag: &'a str, current: &str) -> Option<&'a str> {
+    let version = tag.strip_prefix("macos-v")?;
+    let latest = parse_macos_version(version)?;
+    (latest.3 > 0 && latest > parse_macos_version(current)?).then_some(version)
 }
 
 fn unix_now() -> u64 {
@@ -75,6 +103,14 @@ fn limited(at: u64) -> String {
     format!("GitHub ограничил запросы до {time}")
 }
 
+fn install_asset(v: &serde_json::Value, name: &str) -> Option<(String, u64, String)> {
+    let a = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(name))?;
+    let url = a.get("browser_download_url")?.as_str()?.to_string();
+    let size = a.get("size")?.as_u64()?;
+    let sha = a.get("digest")?.as_str()?.strip_prefix("sha256:")?.to_ascii_lowercase();
+    Some((url, size, sha))
+}
+
 /// Когда проверять снова: через полчаса, а после отказа по лимиту — не раньше, чем разрешил GitHub.
 pub fn next_check() -> Duration {
     POLL.max(Duration::from_secs(RETRY_AT.load(Ordering::Relaxed).saturating_sub(unix_now())))
@@ -87,7 +123,8 @@ pub fn check(app: AppInfo<'_>) -> Result<Option<Release>, String> {
     if at > unix_now() {
         return Err(limited(at));
     }
-    let api = app.repository.replace("https://github.com/", "https://api.github.com/repos/");
+    let repository = app.release_repository();
+    let api = repository.replace("https://github.com/", "https://api.github.com/repos/");
     let resp = http_client(app)?.get(format!("{api}/releases/latest")).send().map_err(|e| crate::config::chain(&e))?;
     // 404 — релизов ещё нет.
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -102,23 +139,26 @@ pub fn check(app: AppInfo<'_>) -> Result<Option<Release>, String> {
     }
     let v: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
     let tag = v.get("tag_name").and_then(|t| t.as_str()).ok_or("в релизе нет версии")?;
-    let (Some(latest), Some(current)) = (parse_version(tag), parse_version(app.version)) else {
-        return Err(format!("непонятная версия {tag}"));
+    #[cfg(target_os = "macos")]
+    let Some(version) = macos_update(tag, app.version) else { return Ok(None) };
+    #[cfg(not(target_os = "macos"))]
+    let version = {
+        let (Some(latest), Some(current)) = (parse_version(tag), parse_version(app.version)) else {
+            return Err(format!("непонятная версия {tag}"));
+        };
+        if latest <= current {
+            return Ok(None);
+        }
+        tag.trim_start_matches('v')
     };
-    if latest <= current {
-        return Ok(None);
-    }
-    let exe_asset = format!("{}.exe", app.name);
+    let exe = if cfg!(target_os = "macos") {
+        install_asset(&v, "yamusic-rs-macos-universal.zip")
+    } else if cfg!(windows) {
+        install_asset(&v, &format!("{}.exe", app.name))
+    } else {
+        None
+    };
     let apk_asset = format!("{}-arm64-v8a.apk", app.name);
-    // На Linux exe не нужен: новый пакет ставится со страницы релиза.
-    let assets = v.get("assets").and_then(|a| a.as_array()).filter(|_| cfg!(windows));
-    let exe = assets.and_then(|assets| {
-        let a = assets.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(exe_asset.as_str()))?;
-        let url = a.get("browser_download_url")?.as_str()?.to_string();
-        let size = a.get("size")?.as_u64()?;
-        let sha = a.get("digest")?.as_str()?.strip_prefix("sha256:")?.to_ascii_lowercase();
-        Some((url, size, sha))
-    });
     let apk = v
         .get("assets")
         .and_then(|a| a.as_array())
@@ -126,12 +166,12 @@ pub fn check(app: AppInfo<'_>) -> Result<Option<Release>, String> {
         .and_then(|assets| assets.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(apk_asset.as_str())))
         .and_then(|a| a.get("browser_download_url")?.as_str());
     Ok(Some(Release {
-        version: tag.trim_start_matches('v').to_string(),
+        version: version.to_string(),
         // Страницу откроет браузер системы: адрес из ответа берём, только если это https.
         page: apk
             .or_else(|| v.get("html_url").and_then(|u| u.as_str()))
             .and_then(crate::api::client::browser_url)
-            .unwrap_or_else(|| app.repository.to_string()),
+            .unwrap_or_else(|| repository.to_string()),
         exe,
     }))
 }
@@ -141,11 +181,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_asset() {
+        let url = "https://github.com/MrSomFeRGO/yamusic-rs-macos/releases/download/macos-v1.2.3-1/yamusic-rs-macos-universal.zip";
+        let release = serde_json::json!({"assets": [
+            {"name": "yamusic-rs-macos-arm64.zip"},
+            {"name": "yamusic-rs-macos-universal.zip", "browser_download_url": url, "size": 42, "digest": "sha256:AB"},
+        ]});
+        assert_eq!(install_asset(&release, "yamusic-rs-macos-universal.zip"), Some((url.into(), 42, "ab".into())));
+        assert_eq!(install_asset(&release, "yamusic-rs-macos-arm64.zip"), None);
+    }
+
+    #[test]
     fn versions() {
         assert_eq!(parse_version("v0.2.0"), Some((0, 2, 0)));
         assert_eq!(parse_version("1.10"), Some((1, 10, 0)));
         assert!(parse_version("v0.10.0") > parse_version("0.9.9"));
         assert_eq!(parse_version("latest"), None);
+    }
+
+    #[test]
+    fn macos_versions() {
+        assert_eq!(parse_macos_version("1.2.1"), Some((1, 2, 1, 0)));
+        assert_eq!(parse_macos_version("1.2.1-2"), Some((1, 2, 1, 2)));
+        for (current, tag, expected) in [
+            ("1.2.1", "macos-v1.2.1-1", Some("1.2.1-1")),
+            ("1.2.1-1", "macos-v1.2.1-2", Some("1.2.1-2")),
+            ("1.2.1-2", "macos-v1.2.1-10", Some("1.2.1-10")),
+            ("1.2.1-10", "macos-v1.2.2-1", Some("1.2.2-1")),
+            ("1.2.2-1", "macos-v1.2.1-99", None),
+            ("1.2.2-1", "macos-v1.2.2-1", None),
+            ("1.2.1-1", "v1.2.2", None),
+        ] {
+            assert_eq!(macos_update(tag, current), expected, "{current} → {tag}");
+        }
+        for tag in ["macos-v1.2.2", "macos-v1.2.2-0", "macos-v1.2-2", "macos-v1.2.2.1-2", "macos-v1.2.2-+2", "macos-v1.2.2-2-3"] {
+            assert_eq!(macos_update(tag, "1.2.1"), None, "{tag}");
+        }
     }
 
     #[test]

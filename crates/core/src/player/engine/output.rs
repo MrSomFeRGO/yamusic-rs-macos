@@ -15,7 +15,7 @@ use crate::player::{Loudness, Repeat};
 
 use super::{Engine, End};
 
-/// Имя выхода Windows по умолчанию.
+/// Имя выхода по умолчанию.
 #[cfg(windows)]
 fn default_output_name() -> Option<String> {
     use rodio::cpal::traits::HostTrait;
@@ -63,7 +63,9 @@ fn open_output() -> Result<Output, rodio::StreamError> {
 
 #[cfg(windows)]
 pub(super) const NO_OUTPUT: &str = "Не найдено аудиоустройство";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(super) const NO_OUTPUT: &str = "Не открылся звуковой выход по умолчанию";
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(super) const NO_OUTPUT: &str = "Не открылся звуковой выход по умолчанию. Для PipeWire нужен pipewire-alsa";
 
 /// Сколько позиция может стоять на месте у играющего скачанного трека.

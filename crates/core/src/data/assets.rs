@@ -14,13 +14,23 @@ pub struct Asar {
     index: serde_json::Value,
 }
 
-/// Официального клиента под Linux нет, там ассеты только с сайта.
+#[cfg(windows)]
 fn asar_path() -> Option<PathBuf> {
-    if cfg!(not(windows)) {
-        return None;
-    }
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     Some(PathBuf::from(local).join("Programs").join("YandexMusic").join("resources").join("app.asar"))
+}
+
+#[cfg(target_os = "macos")]
+fn asar_path() -> Option<PathBuf> {
+    let home_apps = std::env::home_dir().map(|home| home.join("Applications"));
+    [PathBuf::from("/Applications")].into_iter().chain(home_apps)
+        .flat_map(|dir| ["Яндекс Музыка.app", "Yandex Music.app"].map(|app| dir.join(app).join("Contents/Resources/app.asar")))
+        .find(|path| path.is_file())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn asar_path() -> Option<PathBuf> {
+    None
 }
 
 impl Asar {
