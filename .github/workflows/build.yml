@@ -16,7 +16,7 @@ on:
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       # secrets нельзя использовать в if, поэтому вычисляем флаг здесь.
       HAS_SIGN_CERT: ${{ secrets.SIGN_CERT_P12 != '' && secrets.SIGN_IDENTITY != '' }}

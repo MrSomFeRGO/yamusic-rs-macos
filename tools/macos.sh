@@ -52,6 +52,7 @@ if [[ ! "$REV" =~ ^[1-9][0-9]?$ ]]; then
 fi
 BUILD_VERSION="$((X * 100 + Y)).${Z}.${REV}"
 export YAMUSIC_MACOS_VERSION="${VERSION}-${REV}"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
 OUT=target/macos
 APP="$OUT/Яндекс Музыка RS.app"
 mkdir -p "$OUT"
