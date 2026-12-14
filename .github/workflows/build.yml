@@ -1,243 +1,158 @@
-# Каждый push и PR: clippy, тесты и сборки в артефактах: exe для Windows, .deb, .rpm и
-# AppImage для Linux (x86_64 и aarch64), APK для Android. Тег v* (например v1.0.1): то же
-# и релиз со всеми файлами. Его создаёт отдельное задание после всех сборок. Встроенная
-# обновлялка на Windows ищет в релизе yamusic-rs.exe, на Android — APK.
+# macOS-форк: собирается только Universal .app для macOS (Apple Silicon и Intel), без Windows,
+# Linux и Android — их сборки остаются в апстриме. Каждый push и PR: clippy, тесты и артефакты
+# yamusic-rs-universal.dmg и yamusic-rs-macos-universal.zip. Тег macos-v* (например macos-v1.2.1-1): то же
+# и релиз с обоими файлами. Встроенное автообновление на macOS ищет в релизе файл с именем
+# ровно yamusic-rs-macos-universal.zip — переименовывать его нельзя.
+# Подпись опциональна: секреты SIGN_CERT_P12, SIGN_CERT_PASSWORD и SIGN_IDENTITY подписывают
+# .app Developer ID или самоподписанным сертификатом, без них tools/macos.sh делает ad-hoc.
 name: Сборка
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['macos-v*']
   pull_request:
   workflow_dispatch:
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  macos:
+    runs-on: macos-15
+    env:
+      # secrets нельзя использовать в if, поэтому вычисляем флаг здесь.
+      HAS_SIGN_CERT: ${{ secrets.SIGN_CERT_P12 != '' && secrets.SIGN_IDENTITY != '' }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Тег совпадает с версией в Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
+        if: startsWith(github.ref, 'refs/tags/macos-v')
         run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^macos-v([1-9][0-9]?\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?))-([1-9][0-9]?)$ ]]; then
+            echo "::error::Некорректный тег $GITHUB_REF_NAME (ожидается macos-vX.Y.Z-N, X,N=1..99, Y,Z=0..99)"
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]} rev=${BASH_REMATCH[4]}
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+          if [ "$v" != "$version" ]; then
             echo "::error::Тег $GITHUB_REF_NAME, а в Cargo.toml версия $v"
             exit 1
           fi
+          printf 'MACOS_REV=%s\nYAMUSIC_MACOS_VERSION=%s-%s\n' "$rev" "$version" "$rev" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
 
-      - run: cargo clippy --release --all-targets -- -D warnings
-      - run: cargo test --release
-      - run: cargo build --release
+      - run: cargo lint
+      - run: cargo tests
+
+      # Опционально: импорт сертификата подписи из секретов. Если SIGN_CERT_P12 или
+      # SIGN_IDENTITY пусты, шаг пропускается, и tools/macos.sh подпишет ad-hoc.
+      - name: Импорт сертификата подписи
+        if: env.HAS_SIGN_CERT == 'true'
+        env:
+          SIGN_CERT_P12: ${{ secrets.SIGN_CERT_P12 }}
+          SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
+        run: |
+          printf '%s' "$SIGN_CERT_P12" | base64 --decode > "$RUNNER_TEMP/sign.p12"
+          security create-keychain -p "" build.keychain-db
+          security unlock-keychain -p "" build.keychain-db
+          security import "$RUNNER_TEMP/sign.p12" -k build.keychain-db -P "$SIGN_CERT_PASSWORD" -A
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" build.keychain-db
+          security list-keychains -d user -s build.keychain-db $(security list-keychains -d user | tr -d ' "')
+          rm -f "$RUNNER_TEMP/sign.p12"
+
+      # Скрипт сам делает .app, .dmg и ZIP для автообновления (ditto с
+      # --sequesterRsrc --keepParent): перепаковывать ZIP ещё раз не нужно.
+      - name: Universal .app, .dmg и ZIP
+        env:
+          SIGN_IDENTITY: ${{ env.HAS_SIGN_CERT == 'true' && secrets.SIGN_IDENTITY || '' }}
+        run: ./tools/macos.sh --universal
 
       - name: SHA-256
-        shell: pwsh
-        run: (Get-FileHash target/release/yamusic-rs.exe -Algorithm SHA256).Hash.ToLower()
-
-      # Без zip: из артефактов скачивается сразу yamusic-rs.exe.
-      - uses: actions/upload-artifact@v7
-        with:
-          name: yamusic-rs-exe
-          path: target/release/yamusic-rs.exe
-          archive: false
-
-  # Ubuntu 22.04 — самая старая glibc (2.35) среди поддерживаемых: собранное здесь
-  # запускается и на ней, и на всех более новых дистрибутивах.
-  linux:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Зависимости сборки
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2-dev libfontconfig1-dev libfreetype-dev \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev \
-            libxcursor-dev libxi-dev libxrandr-dev
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-
-      - run: cargo clippy --release --all-targets -- -D warnings
-      - run: cargo test --release
-      - run: cargo build --release
-
-      - name: Пакеты
-        id: pkg
-        run: |
-          command -v cargo-deb >/dev/null || cargo install --locked cargo-deb
-          command -v cargo-generate-rpm >/dev/null || cargo install --locked cargo-generate-rpm
-          tools/appimage.sh
-          cargo deb --no-build
-          cargo generate-rpm
-          echo "deb=$(ls target/debian/*.deb)" >> "$GITHUB_OUTPUT"
-          echo "rpm=$(ls target/generate-rpm/*.rpm)" >> "$GITHUB_OUTPUT"
-
-      - name: SHA-256
-        run: sha256sum target/release/yamusic-rs target/appimage/*.AppImage ${{ steps.pkg.outputs.deb }} ${{ steps.pkg.outputs.rpm }}
+        run: shasum -a 256 target/macos/yamusic-rs-universal.dmg target/macos/yamusic-rs-macos-universal.zip
 
       # По файлу на артефакт: без zip каждый скачивается как есть.
       - uses: actions/upload-artifact@v7
         with:
-          name: appimage-x86_64
-          path: target/appimage/yamusic-rs-x86_64.AppImage
+          name: yamusic-rs-universal.dmg
+          path: target/macos/yamusic-rs-universal.dmg
           archive: false
       - uses: actions/upload-artifact@v7
         with:
-          name: deb-x86_64
-          path: ${{ steps.pkg.outputs.deb }}
-          archive: false
-      - uses: actions/upload-artifact@v7
-        with:
-          name: rpm-x86_64
-          path: ${{ steps.pkg.outputs.rpm }}
+          name: yamusic-rs-macos-universal.zip
+          path: target/macos/yamusic-rs-macos-universal.zip
           archive: false
 
-  # Нативный ARM-раннер на той же Ubuntu 22.04 (glibc 2.35), без qemu и кросс-тулчейна.
-  # Clippy и тесты уже прошли на x86_64, здесь только сборка и пакеты.
-  linux-arm64:
-    runs-on: ubuntu-22.04-arm
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Зависимости сборки
+      # Чистим временный keychain даже при падении сборки или подписи.
+      - name: Удалить временный keychain
+        if: always()
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2-dev libfontconfig1-dev libfreetype-dev             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev             libxcursor-dev libxi-dev libxrandr-dev
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - run: cargo build --release
-
-      - name: Пакеты
-        id: pkg
-        run: |
-          command -v cargo-deb >/dev/null || cargo install --locked cargo-deb
-          command -v cargo-generate-rpm >/dev/null || cargo install --locked cargo-generate-rpm
-          tools/appimage.sh
-          cargo deb --no-build
-          cargo generate-rpm
-          echo "deb=$(ls target/debian/*.deb)" >> "$GITHUB_OUTPUT"
-          echo "rpm=$(ls target/generate-rpm/*.rpm)" >> "$GITHUB_OUTPUT"
-
-      - name: SHA-256
-        run: sha256sum target/release/yamusic-rs target/appimage/*.AppImage ${{ steps.pkg.outputs.deb }} ${{ steps.pkg.outputs.rpm }}
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: appimage-aarch64
-          path: target/appimage/yamusic-rs-aarch64.AppImage
-          archive: false
-      - uses: actions/upload-artifact@v7
-        with:
-          name: deb-arm64
-          path: ${{ steps.pkg.outputs.deb }}
-          archive: false
-      - uses: actions/upload-artifact@v7
-        with:
-          name: rpm-aarch64
-          path: ${{ steps.pkg.outputs.rpm }}
-          archive: false
-
-  # APK для телефонов (arm64-v8a, Android 8+). Ключ выпуска лежит в секретах репозитория,
-  # без него по тегу сборка падает: APK с другой подписью не встанет поверх уже установленного.
-  android:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Ключ выпуска есть
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
-        run: |
-          if [ -z "$ANDROID_KEYSTORE" ]; then
-            echo "::error::Нет секрета ANDROID_KEYSTORE"
-            exit 1
+          keychain="$HOME/Library/Keychains/build.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain" || true
+            rm -f "$keychain"
           fi
 
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: android -> target
-
-      # Версия — как NDK_VERSION в tools/apk.sh.
-      - name: NDK r30
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;30.0.16248370" > /dev/null
-
-      - name: APK
-        env:
-          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        run: tools/apk.sh
-
-      - name: SHA-256
-        run: sha256sum target/apk/yamusic-rs-arm64-v8a.apk
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: apk-arm64-v8a
-          path: target/apk/yamusic-rs-arm64-v8a.apk
-          archive: false
-
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, linux-arm64, android]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/macos-v') && github.event.created
+    concurrency: { group: release, cancel-in-progress: false }
+    needs: [macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      # Обязательно: артефакт загружен с archive: false, но это ZIP — без
+      # skip-decompress download-artifact распакует его в папку .app и сломает релиз.
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+          skip-decompress: true
 
-      # В «What's Changed» GitHub кладёт только PR: свои коммиты дописываем туда же.
       - name: Заметки релиза
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          prev=$(gh release view --json tagName --jq .tagName)
-          gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" -f previous_tag_name="$prev" --jq .body > notes.md
-          # Свои коммиты, без PR: заголовок «… (#N)» ставит squash-слияние PR, «X.Y.Z» — коммит версии.
-          gh api "repos/$GH_REPO/compare/$prev...$GITHUB_REF_NAME" --paginate --jq '.commits[]
-            | (.commit.message | split("\n")[0]) as $t
-            | select(($t | test("\\(#[0-9]+\\)")) or ($t | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) | not)
-            | "* \($t) by @\(.author.login // .commit.author.name) in \(.html_url)"' > own.md
-          python3 - <<'EOF'
-          notes = open('notes.md', encoding='utf8').read()
-          own = open('own.md', encoding='utf8').read().strip()
-          head = "## What's Changed\n"
-          if own:
-              if head in notes:
-                  i = notes.index(head) + len(head)
-                  j = notes.find('\n\n', i)
-                  j = len(notes) if j < 0 else j
-                  notes = notes[:j] + '\n' + own + notes[j:]
-              else:
-                  notes = head + own + '\n\n' + notes
-          open('notes.md', 'w', encoding='utf8').write(notes)
+          cat > macos.md <<'EOF'
+          ## macOS
+
+          Требуется macOS 12+ на Apple Silicon или Intel. Для установки скачайте
+          `yamusic-rs-universal.dmg`, для встроенного обновления — `yamusic-rs-macos-universal.zip`.
+
+          Сборка без платной подписи Apple: при первом запуске нажмите «Открыть всё равно» или один
+          раз снимите карантин командой
+          `xattr -cr "/Applications/Яндекс Музыка RS.app"`.
           EOF
+          prev=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          if [ -n "$prev" ]; then
+            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" \
+              -f previous_tag_name="$prev" --jq .body > notes.md
+          else
+            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > notes.md
+          fi
+          cat macos.md notes.md > release.md
+
+      - name: Проверка файлов релиза
+        run: |
+          for f in dist/yamusic-rs-universal.dmg dist/yamusic-rs-macos-universal.zip; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Нет файла $f"
+              ls -lR dist
+              exit 1
+            fi
+          done
+          ls -l dist
 
       - name: Релиз
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Яндекс Музыка RS ${GITHUB_REF_NAME#v}" --notes-file notes.md
+        run: |
+          VERSION="${GITHUB_REF_NAME#macos-v}"
+          gh release create "$GITHUB_REF_NAME" \
+            dist/yamusic-rs-universal.dmg \
+            dist/yamusic-rs-macos-universal.zip \
+            --verify-tag --latest --title "v${VERSION}" --notes-file release.md
