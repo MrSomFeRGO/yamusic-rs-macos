@@ -2,7 +2,7 @@
 
 Три крейта:
 
-- **`yamusic-rs`** (корень, `src/`) — десктоп для Windows и Linux: окно на Slint и всё, что связано с системой.
+- **`yamusic-rs`** (корень, `src/`) — десктоп для Windows, Linux и macOS: окно на Slint и всё, что связано с системой.
 - **`yamusic-core`** (`crates/core/`) — всё, что не знает про окна: API Яндекса, звук, плеер, кэш и настройки. Его же подключает Android.
 - **`android/`** — клиент для Android. Ядро подключает по пути, но в воркспейс не входит: у него свои профили сборки (`opt-level = "s"`), а `cargo test` на десктопе не должен тянуть `jni`.
 
@@ -55,12 +55,14 @@ update.rs       проверка релизов на GitHub
 ```text
 main.rs         точка входа: один экземпляр, выбор рендерера
 platform/       всё, что зависит от ОС, за PlatformHandles
-  sys/          windows.rs и linux.rs: окна, пути, автозапуск, диалоги
-  secret.rs     токен: DPAPI на Windows, связка ключей на Linux
+  sys/          windows.rs, linux.rs и macos.rs: окна, пути, автозапуск, диалоги
+  secret.rs     хранение токенов через DPAPI на Windows и Secret Service на Linux
   smtc.rs, thumbbar.rs, tray.rs   медиапанель, кнопки на миниатюре и трей Windows
   mpris.rs      медиаклавиши Linux
+  nowplaying.rs медиапанель macOS («Сейчас играет»)
+  menubar.rs    значок и меню в строке меню macOS
   discord.rs    Rich Presence
-  update.rs     замена exe на лету
+  update.rs     замена exe или .app на лету
 gui/            связь Slint с ядром
   mod.rs        Ctx (общий контекст окна) и run()
   state.rs      состояние интерфейса по доменам
@@ -76,6 +78,9 @@ sprites.rs      спрайт иконок и шрифты для Slint пове�
 yandex_id.rs    окно входа через Яндекс ID
 ui/             разметка Slint; state.slint — глобал App, models.slint — структуры строк и карточек
 ```
+
+На macOS ядро сохраняет токены входа и обновления в `config.json` с правами `0600`
+(чтение и запись только для владельца).
 
 ## Как ходят данные
 

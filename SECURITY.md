@@ -9,7 +9,7 @@ RS хранит токен вашего аккаунта Яндекса и са�
 ## Как сообщить
 
 Не в публичный issue и не в обсуждения, а через
-[Security → Report a vulnerability](https://github.com/SpolzerMod/yamusic-rs/security/advisories/new).
+[Security → Report a vulnerability](https://github.com/MrSomFeRGO/yamusic-rs-macos/security/advisories/new).
 Отчёт видят только владельцы репозитория, обсуждение и исправление идут там же.
 
 Что написать:
@@ -33,7 +33,7 @@ CVE. Пока исправление не вышло, не рассказыва�
 **Токен**
 
 - Токен отправляется куда-то кроме `yandex.ru` и `yandex.net`, не по https или попадает в лог.
-- Токен может прочитать другая учётная запись Windows, другой пользователь Linux, другое приложение
+- Токен может прочитать другая учётная запись Windows, Linux или macOS, другое приложение
   на Android или программа без доступа к DPAPI и связке ключей текущего пользователя.
 
 **Обновления**
@@ -49,11 +49,11 @@ CVE. Пока исправление не вышло, не рассказыва�
 ## Что не считается
 
 - Ошибки и изменения в API Яндекса, падения приложения и расхождения с оригиналом. Это обычные баги,
-  о них пишите в [issues](https://github.com/SpolzerMod/yamusic-rs/issues).
+  о них пишите в [issues](https://github.com/MrSomFeRGO/yamusic-rs-macos/issues).
 - Атаки, для которых у злоумышленника уже есть доступ к вашей разблокированной учётной записи, права
   администратора или root.
-- Отсутствие цифровой подписи у exe: подлинность проверяется по SHA-256 и логу сборки, как описано
-  в [README](README.md#как-проверить-что-exe-собран-из-этих-исходников).
+- Подпись macOS-сборки в режиме ad-hoc. Контрольные суммы SHA-256 публикуются в логе сборки, как описано
+  в [README](README.md#как-проверить-что-app-собран-из-этих-исходников).
 - Сторонние сборки и форки: о них сообщайте их авторам.
 
 ## Как устроена защита
@@ -63,10 +63,11 @@ CVE. Пока исправление не вышло, не рассказыва�
 | Вход | По коду устройства через ya.ru/device, пароль приложение не видит. |
 | Токен на Windows | Шифруется DPAPI, расшифровать может только ваша учётная запись на этом компьютере. |
 | Токен на Linux | Лежит в связке ключей (Secret Service), в `config.json` только имя записи. Без связки — в файле с правами только для вашего пользователя. |
+| Токены на macOS | Лежат открытым текстом в `config.json` с правами `0600` (чтение и запись только для владельца). |
 | Токен на Android | Во внутренней папке приложения, другим приложениям она недоступна. |
 | Сеть | Токен уходит только по https и только на `yandex.ru` и `yandex.net`: это проверяет `token_allowed` в [`crates/core/src/api/client.rs`](crates/core/src/api/client.rs), у неё есть тесты. Кроме Яндекса — только `api.github.com` и локальный Discord. Телеметрии нет. |
 | Обновления | Файл скачивается из релиза на GitHub и сверяется с SHA-256, который GitHub посчитал при загрузке: [`src/platform/update.rs`](src/platform/update.rs). |
-| Сборка | Релизы собирает GitHub Actions из кода тега, лог открыт. Два прогона одного тега дают побайтно одинаковые exe, бинарник и `.deb`, это можно проверить форком, как описано в [README](README.md#как-проверить-что-exe-собран-из-этих-исходников). |
+| Сборка | Релизы macOS собирает GitHub Actions из кода тега. Лог с контрольными суммами артефактов открыт, см. [README](README.md#как-проверить-что-app-собран-из-этих-исходников). |
 
 Если вы потеряли компьютер или больше не доверяете приложению, отзовите токен на
 [id.yandex.ru](https://id.yandex.ru/security): «Безопасность → Входы и устройства».
@@ -76,7 +77,7 @@ CVE. Пока исправление не вышло, не рассказыва�
 ## In English
 
 Please report security issues privately via
-[Report a vulnerability](https://github.com/SpolzerMod/yamusic-rs/security/advisories/new), never in public
+[Report a vulnerability](https://github.com/MrSomFeRGO/yamusic-rs-macos/security/advisories/new), never in public
 issues or discussions. Include what happens, how to reproduce it, the RS version and your OS, but not your
 token. Only the latest release gets fixes. Confirmed issues are fixed in a private advisory, shipped as a new
 release and then disclosed with credit to the reporter.

@@ -2,7 +2,9 @@
 
 Как собрать RS, проверить правку и оформить pull request. Помогать можно и без кода: подробный отчёт
 об ошибке или скриншоты «оригинал и RS» при одинаковом размере окна — через
-[issues](https://github.com/SpolzerMod/yamusic-rs/issues/new/choose).
+[issues](https://github.com/MrSomFeRGO/yamusic-rs-macos/issues/new/choose).
+
+Этот форк поддерживает сборку для macOS на основе [SpolzerMod/yamusic-rs](https://github.com/SpolzerMod/yamusic-rs).
 
 ## Главное правило
 
@@ -16,7 +18,7 @@ RS — копия официального приложения, только л
   берёт их у установленного оригинала или с music.yandex.ru.
 
 Новую возможность, которой нет в оригинале, или крупную переделку сначала обсудите
-в [идеях](https://github.com/SpolzerMod/yamusic-rs/discussions/categories/ideas) или в issue. Так правка не упрётся
+в [issues форка](https://github.com/MrSomFeRGO/yamusic-rs-macos/issues). Так правка не упрётся
 в «спасибо, но нет» после недели работы.
 
 ## Подготовка
@@ -25,8 +27,8 @@ RS — копия официального приложения, только л
 
 ```bash
 rustup update stable
-git clone https://github.com/SpolzerMod/yamusic-rs
-cd yamusic-rs
+git clone https://github.com/MrSomFeRGO/yamusic-rs-macos
+cd yamusic-rs-macos
 ```
 
 <details>
@@ -67,7 +69,26 @@ sudo pacman -S --needed base-devel alsa-lib fontconfig freetype2 wayland libxkbc
 
 Пакеты собираются из готового бинарника: `cargo deb --no-build` ([cargo-deb](https://github.com/kornelski/cargo-deb)),
 `cargo generate-rpm` ([cargo-generate-rpm](https://github.com/cat-in-136/cargo-generate-rpm)) и `tools/appimage.sh`.
-Релизы собираются на Ubuntu 22.04: собранное на более новой системе потребует её версию glibc.
+В апстриме Linux-пакеты собираются на Ubuntu 22.04: собранное на более новой системе потребует её версию glibc.
+
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
+
+<br>
+
+Нужны инструменты Xcode: компилятор C и линкер.
+
+```bash
+xcode-select --install
+cargo run-fast                               # запустить приложение
+tools/macos.sh --universal                   # Universal .app и .dmg для Apple Silicon и Intel
+```
+
+`tools/macos.sh --universal` сам собирает оба бинарника и склеивает их в один; `--no-build` возьмёт
+уже собранные, `--no-dmg` оставит только `.app`. Без `SIGN_IDENTITY` приложение подписывается ad-hoc —
+этого хватает для проверки, но не для раздачи. Результат лежит в `target/macos`.
 
 </details>
 
@@ -99,12 +120,11 @@ cargo lint       # clippy по всему воркспейсу, предупре
 cargo tests      # тесты ядра и десктопа
 ```
 
-Перед pull request `cargo lint` и `cargo tests` должны проходить без ошибок. CI потом прогоняет то же
-самое в `--release` на Windows и Linux и собирает все пакеты и APK, их можно скачать из артефактов
-прогона.
+Перед pull request `cargo lint` и `cargo tests` должны проходить без ошибок. CI прогоняет их же
+на macOS и собирает Universal `.app`, `.dmg` и `.zip`, их можно скачать из артефактов прогона.
 
-Лог приложения пишется в `%APPDATA%\yamusic-rs\log.txt` (на Linux `~/.config/yamusic-rs/log.txt`),
-в debug-сборке он дублируется в консоль.
+Лог приложения пишется в `%APPDATA%\yamusic-rs\log.txt` (на Linux `~/.config/yamusic-rs/log.txt`,
+на macOS `~/Library/Application Support/yamusic-rs/log.txt`), в debug-сборке он дублируется в консоль.
 
 ## Где что лежит
 
@@ -112,12 +132,12 @@ cargo tests      # тесты ядра и десктопа
 | :--- | :--- |
 | `crates/core` | Ядро без интерфейса: API Яндекса, звук, плеер, очередь, кэш, настройки. Его используют и десктоп, и Android. |
 | `src/gui` | Связь окна с ядром: страницы, меню, модальные окна, состояние интерфейса. |
-| `src/platform` | Системный слой: трей, медиаклавиши, MPRIS, автозапуск, хранение токена. |
+| `src/platform` | Системный слой: трей, медиаклавиши, MPRIS, Now Playing и меню-бар macOS, автозапуск, хранение токена. |
 | `ui` | Интерфейс на Slint. `classic*.slint` — классическое оформление. |
 | `android` | Оболочка для Android поверх того же ядра. |
 | `vendor` | Slint с нашими правками выделения текста, отличия — в `vendor/slint-1.19.1.patch`. |
-| `tools` | Скрипты: снятие палитры и темы с оригинала, сборка AppImage и APK. |
-| `packaging` | Ярлык, значки и `PKGBUILD` для Linux. |
+| `tools` | Скрипты: снятие палитры и темы с оригинала, сборка AppImage, APK и macOS. |
+| `packaging` | Ярлык, значки, `PKGBUILD` для Linux и `Info.plist` для macOS. |
 
 Подробная карта модулей и путь данных от клика до звука — в [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Там же по шагам разобрано, [как добавить новую страницу](docs/ARCHITECTURE.md#новая-страница-от-запроса-до-экрана):
@@ -171,7 +191,7 @@ cargo tests      # тесты ядра и десктопа
 
 Что происходит после отправки:
 
-1. CI собирает правку на всех системах. Если он красный, посмотрите лог: чаще всего это clippy.
+1. CI собирает правку на macOS. Если он красный, посмотрите лог: чаще всего это clippy.
 2. Мейнтейнер смотрит код и, если нужно, просит поправить. Проект ведёт один человек в свободное время,
    так что ответ может занять несколько дней.
 3. После вливания правка попадает в ближайший релиз, а вы — в список участников в заметках к нему.
@@ -191,9 +211,9 @@ cd android
 
 ## Релиз
 
-Релиз собирает [`.github/workflows/build.yml`](.github/workflows/build.yml) из тега `vX.Y.Z`, версия
-в теге должна совпадать с `Cargo.toml`. Встроенное обновление ищет в релизе файл с именем ровно
-`yamusic-rs.exe`, поэтому переименовывать его нельзя.
+Релиз собирает [`.github/workflows/build.yml`](.github/workflows/build.yml) из тега `macos-vX.Y.Z-N`.
+Версия `X.Y.Z` должна совпадать с `Cargo.toml`, а `N` задаёт номер сборки для этой версии.
+Встроенное обновление на macOS ищет в релизе файл с именем `yamusic-rs-macos-universal.zip`.
 
 ---
 
