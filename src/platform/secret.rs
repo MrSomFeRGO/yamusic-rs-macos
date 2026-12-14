@@ -1,6 +1,7 @@
 //! Где хранить токен. Windows: шифрование DPAPI, расшифровать может только та же учётная
 //! запись на том же компьютере, в config.json лежит base64 шифротекста. Linux: связка ключей
 //! пользователя через Secret Service, в config.json только имя записи.
+//! macOS: токены в config.json с правами 0600.
 
 #[cfg(windows)]
 use base64::Engine as _;
@@ -146,7 +147,7 @@ mod keyring {
 #[cfg(target_os = "linux")]
 const IN_KEYRING: &str = "keyring:";
 
-/// Спрятать секрет для хранения в конфиге. `name` различает секреты в связке ключей Linux,
+/// Спрятать секрет для хранения в конфиге. `name` различает секреты в связке ключей,
 /// DPAPI на Windows он не нужен. None — спрятать негде.
 pub fn seal(name: &str, plain: &str) -> Option<String> {
     #[cfg(windows)]
@@ -158,7 +159,6 @@ pub fn seal(name: &str, plain: &str) -> Option<String> {
     {
         keyring::store(name, plain).then(|| format!("{IN_KEYRING}{name}"))
     }
-    // Android: config.json и так лежит в личной папке приложения, другим приложениям её не прочесть.
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (name, plain);

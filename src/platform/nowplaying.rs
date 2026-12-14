@@ -1,0 +1,414 @@
+//! Now Playing и медиаклавиши macOS. Обложка общая с мини-плеером.
+
+use block2::RcBlock;
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker};
+use objc2_app_kit::{NSEventTrackingRunLoopMode, NSImage};
+use objc2_foundation::{
+    NSData, NSMutableDictionary, NSNumber, NSObject, NSObjectNSThreadPerformAdditions, NSRunLoop,
+    NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+};
+use objc2_media_player::*;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ptr::NonNull;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+use yamusic_core::api::Track;
+use yamusic_core::config::log;
+use yamusic_core::player::{Player, Repeat};
+
+use super::{menubar, sys, MediaEvent};
+
+type Callback = Arc<dyn Fn(MediaEvent) + Send + Sync>;
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[ivars = Callback]
+    struct RemoteTarget;
+
+    impl RemoteTarget {
+        #[unsafe(method(handleMediaEvent:))]
+        fn handle_event(&self, event: &MPRemoteCommandEvent) {
+            let Some(_mtm) = MainThreadMarker::new() else { return };
+            let event = unsafe {
+                if let Some(event) = event.downcast_ref::<MPChangePlaybackPositionCommandEvent>() {
+                    let position = event.positionTime() as f32;
+                    if !position.is_finite() { return }
+                    MediaEvent::Seek(position)
+                } else if let Some(event) = event.downcast_ref::<MPChangeRepeatModeCommandEvent>() {
+                    MediaEvent::Repeat(match event.repeatType() {
+                        MPRepeatType::One => Repeat::One,
+                        MPRepeatType::All => Repeat::All,
+                        _ => Repeat::Off,
+                    })
+                } else if let Some(event) = event.downcast_ref::<MPChangeShuffleModeCommandEvent>() {
+                    MediaEvent::Shuffle(event.shuffleType() != MPShuffleType::Off)
+                } else {
+                    return;
+                }
+            };
+            (self.ivars())(event);
+        }
+    }
+);
+
+struct Session {
+    timer: Retained<NSTimer>,
+    commands: Vec<(Retained<MPRemoteCommand>, Retained<AnyObject>)>,
+}
+
+thread_local! {
+    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    static UPDATE: RefCell<Update> = RefCell::new(Update::default());
+}
+
+pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Sync + 'static) {
+    let Some(_mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    remove();
+    let on_event: Callback = Arc::new(on_event);
+    let target: Retained<RemoteTarget> = unsafe {
+        msg_send![
+            super(RemoteTarget::alloc().set_ivars(on_event.clone())),
+            init
+        ]
+    };
+    let commands = unsafe {
+        let center = MPRemoteCommandCenter::sharedCommandCenter();
+        [
+            (center.playCommand(), Some(MediaEvent::Play)),
+            (center.pauseCommand(), Some(MediaEvent::Pause)),
+            (center.togglePlayPauseCommand(), Some(MediaEvent::PlayPause)),
+            (center.nextTrackCommand(), Some(MediaEvent::Next)),
+            (center.previousTrackCommand(), Some(MediaEvent::Prev)),
+            (center.changePlaybackPositionCommand().into_super(), None),
+            (center.changeRepeatModeCommand().into_super(), None),
+            (center.changeShuffleModeCommand().into_super(), None),
+        ]
+        .into_iter()
+        .map(|(command, event)| {
+            let on_event = on_event.clone();
+            let target = target.clone();
+            let handler = RcBlock::new(move |arg: NonNull<MPRemoteCommandEvent>| {
+                if let Some(event) = event {
+                    on_event(event);
+                } else {
+                    // Foundation удерживает событие до вызова селектора в главном потоке.
+                    target.performSelectorOnMainThread_withObject_waitUntilDone(
+                        sel!(handleMediaEvent:),
+                        Some(arg.as_ref()),
+                        false,
+                    );
+                }
+                MPRemoteCommandHandlerStatus::Success
+            });
+            let token = command.addTargetWithHandler(&handler);
+            command.setEnabled(true);
+            (command, token)
+        })
+        .collect()
+    };
+
+    let tick = move || {
+        autoreleasepool(|_| UPDATE.with(|update| update.borrow_mut().tick(&player)));
+    };
+    tick();
+    let handler = RcBlock::new(move |_: NonNull<NSTimer>| {
+        if MainThreadMarker::new().is_some() {
+            tick();
+        }
+    });
+    let timer = unsafe {
+        let timer = NSTimer::timerWithTimeInterval_repeats_block(0.25, true, &handler);
+        timer.setTolerance(0.05);
+        let run_loop = NSRunLoop::mainRunLoop();
+        run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+        run_loop.addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
+        timer
+    };
+    SESSION.with(|session| *session.borrow_mut() = Some(Session { timer, commands }));
+}
+
+pub(super) fn remove() {
+    let Some(_mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(session) = SESSION.with(|session| session.borrow_mut().take()) else {
+        return;
+    };
+    session.timer.invalidate();
+    unsafe {
+        for (command, target) in session.commands {
+            command.removeTarget(Some(&target));
+            command.setEnabled(false);
+        }
+        let center = MPNowPlayingInfoCenter::defaultCenter();
+        center.setPlaybackState(MPNowPlayingPlaybackState::Stopped);
+        center.setNowPlayingInfo(None);
+    }
+    sys::set_app_nap_disabled(false);
+    UPDATE.with(|update| *update.borrow_mut() = Update::default());
+}
+
+#[derive(Default)]
+struct Update {
+    track: Option<Track>,
+    playing: bool,
+    liked: bool,
+    modes: Option<(Repeat, bool)>,
+    duration: f32,
+    published: Option<(Instant, f32)>,
+    sampled: Option<(Instant, f32)>,
+    cover_url: Option<String>,
+    cover: Option<Cover>,
+    cover_requested: bool,
+    pending: Option<(String, mpsc::Receiver<Option<Vec<u8>>>)>,
+    cache: VecDeque<(String, Cover)>,
+}
+
+impl Update {
+    fn tick(&mut self, player: &Player) {
+        let s = player.state();
+        let track = s.track.as_ref();
+        let playing = track.is_some() && s.playing;
+        let liked = track.is_some_and(|t| player.is_liked(&t.id));
+        let duration = if s.duration > 0.0 {
+            s.duration
+        } else {
+            track.map_or(0.0, |t| t.duration_ms as f32 / 1000.0)
+        };
+        let same_track = match (self.track.as_ref(), track) {
+            (Some(old), Some(t)) => {
+                old.id == t.id
+                    && old.title == t.title
+                    && old.version == t.version
+                    && old.artists == t.artists
+                    && old.album_title == t.album_title
+                    && old.cover == t.cover
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let cover_changed = self.update_cover(
+            track,
+            self.track.as_ref().and_then(|t| t.cover.as_deref())
+                != track.and_then(|t| t.cover.as_deref()),
+        );
+        let state_changed = self.playing != playing || self.track.is_some() != track.is_some();
+        let now = Instant::now();
+        let drift = |(at, position): (Instant, f32)| {
+            let expected = if playing {
+                position + (now - at).as_secs_f32()
+            } else {
+                position
+            };
+            let expected = if duration > 0.0 {
+                expected.min(duration)
+            } else {
+                expected
+            };
+            (expected - s.position).abs()
+        };
+        let seeked = self
+            .sampled
+            .is_some_and(|sample| drift(sample) > if playing { 0.6 } else { 0.01 });
+        let drifted = self.published.is_some_and(|sample| drift(sample) > 2.0);
+        let metadata_changed = !same_track || self.duration != duration || self.published.is_none();
+        if metadata_changed
+            || state_changed
+            || cover_changed
+            || (track.is_some() && (seeked || drifted))
+        {
+            publish(
+                track,
+                duration,
+                s.position,
+                playing,
+                self.cover.as_ref().map(|cover| &*cover.artwork),
+                state_changed || self.published.is_none(),
+            );
+            self.published = Some((now, s.position));
+        }
+        if !same_track || state_changed || cover_changed || self.liked != liked {
+            let title = track.map(title);
+            menubar::update(
+                title.as_deref(),
+                track.map_or("", |t| t.artists.as_str()),
+                playing,
+                liked,
+                self.cover.as_ref().map(|cover| &*cover.image),
+            );
+        }
+        menubar::update_position(s.position, duration, playing && !s.loading, !same_track);
+        if self.playing != playing {
+            sys::set_app_nap_disabled(playing);
+        }
+        if self.modes != Some((s.repeat, s.shuffle)) {
+            unsafe {
+                let center = MPRemoteCommandCenter::sharedCommandCenter();
+                center
+                    .changeRepeatModeCommand()
+                    .setCurrentRepeatType(match s.repeat {
+                        Repeat::Off => MPRepeatType::Off,
+                        Repeat::All => MPRepeatType::All,
+                        Repeat::One => MPRepeatType::One,
+                    });
+                center
+                    .changeShuffleModeCommand()
+                    .setCurrentShuffleType(if s.shuffle {
+                        MPShuffleType::Items
+                    } else {
+                        MPShuffleType::Off
+                    });
+            }
+            self.modes = Some((s.repeat, s.shuffle));
+        }
+        self.track = s.track;
+        self.playing = playing;
+        self.liked = liked;
+        self.duration = duration;
+        self.sampled = Some((now, s.position));
+    }
+
+    fn update_cover(&mut self, track: Option<&Track>, changed: bool) -> bool {
+        if changed {
+            self.cover = None;
+            self.cover_requested = false;
+            self.cover_url = track.and_then(|t| t.cover_url(400));
+        }
+        if let Some((url, rx)) = self.pending.take() {
+            match rx.try_recv() {
+                Ok(data) => {
+                    self.cover_requested |= self.cover_url.as_ref() == Some(&url);
+                    if let Some(cover) = data.as_deref().and_then(Cover::new) {
+                        self.cache.push_front((url, cover));
+                        self.cache.truncate(4);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => self.pending = Some((url, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.cover_requested |= self.cover_url.as_ref() == Some(&url)
+                }
+            }
+        }
+        let Some(url) = self.cover_url.as_ref().filter(|_| self.cover.is_none()) else {
+            return changed;
+        };
+        if let Some((_, cover)) = self.cache.iter().find(|(cached, _)| cached == url) {
+            self.cover = Some(cover.clone());
+            return true;
+        }
+        // После ошибки повторяем запрос при следующем переходе на обложку.
+        if self.pending.is_none() && !self.cover_requested {
+            self.cover_requested = true;
+            let (tx, rx) = mpsc::channel();
+            let download = url.clone();
+            match std::thread::Builder::new()
+                .name("now-playing-cover".into())
+                .spawn(move || {
+                    let bytes = reqwest::blocking::Client::new()
+                        .get(download)
+                        .timeout(Duration::from_secs(10))
+                        .send()
+                        .ok()
+                        .and_then(|response| response.error_for_status().ok())
+                        .and_then(|response| response.bytes().ok());
+                    let _ = tx.send(bytes.map(|bytes| bytes.to_vec()));
+                }) {
+                Ok(_) => self.pending = Some((url.clone(), rx)),
+                Err(e) => log(format!("Now Playing: не запустилась загрузка обложки: {e}")),
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Clone)]
+struct Cover {
+    image: Retained<NSImage>,
+    artwork: Retained<MPMediaItemArtwork>,
+}
+
+impl Cover {
+    fn new(bytes: &[u8]) -> Option<Self> {
+        let data = NSData::with_bytes(bytes);
+        let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+        // MediaPlayer может запросить изображение из другого потока.
+        let remote_image = NSImage::initWithData(NSImage::alloc(), &data)?;
+        let size = remote_image.size();
+        let artwork = unsafe {
+            let handler = RcBlock::new(move |_: NSSize| {
+                NonNull::new_unchecked(Retained::autorelease_return(remote_image.clone()))
+            });
+            MPMediaItemArtwork::initWithBoundsSize_requestHandler(
+                MPMediaItemArtwork::alloc(),
+                size,
+                &handler,
+            )
+        };
+        Some(Self { image, artwork })
+    }
+}
+
+fn title(track: &Track) -> String {
+    if track.version.is_empty() {
+        track.title.clone()
+    } else {
+        format!("{} ({})", track.title, track.version)
+    }
+}
+
+fn publish(
+    track: Option<&Track>,
+    duration: f32,
+    position: f32,
+    playing: bool,
+    artwork: Option<&MPMediaItemArtwork>,
+    state_changed: bool,
+) {
+    unsafe {
+        let center = MPNowPlayingInfoCenter::defaultCenter();
+        let info = track.map(|track| {
+            let info = NSMutableDictionary::<NSString, AnyObject>::new();
+            let set = |value: &AnyObject, key: &NSString| {
+                info.setObject_forKey(value, ProtocolObject::from_ref(key))
+            };
+            set(&NSString::from_str(&title(track)), MPMediaItemPropertyTitle);
+            set(
+                &NSString::from_str(&track.artists),
+                MPMediaItemPropertyArtist,
+            );
+            set(
+                &NSString::from_str(&track.album_title),
+                MPMediaItemPropertyAlbumTitle,
+            );
+            set(
+                &NSNumber::new_f32(duration),
+                MPMediaItemPropertyPlaybackDuration,
+            );
+            set(
+                &NSNumber::new_f32(position),
+                MPNowPlayingInfoPropertyElapsedPlaybackTime,
+            );
+            set(
+                &NSNumber::new_f64(if playing { 1.0 } else { 0.0 }),
+                MPNowPlayingInfoPropertyPlaybackRate,
+            );
+            if let Some(artwork) = artwork {
+                set(artwork, MPMediaItemPropertyArtwork);
+            }
+            info
+        });
+        center.setNowPlayingInfo(info.as_deref().map(|info| &**info));
+        if state_changed {
+            center.setPlaybackState(match (track.is_some(), playing) {
+                (false, _) => MPNowPlayingPlaybackState::Stopped,
+                (true, false) => MPNowPlayingPlaybackState::Paused,
+                (true, true) => MPNowPlayingPlaybackState::Playing,
+            });
+        }
+    }
+}

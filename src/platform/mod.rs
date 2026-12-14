@@ -3,11 +3,16 @@
 pub mod discord;
 #[cfg(target_os = "linux")]
 pub mod mpris;
+#[cfg(target_os = "macos")]
+mod menubar;
+#[cfg(target_os = "macos")]
+mod nowplaying;
 pub mod secret;
 #[cfg(windows)]
 pub mod smtc;
 #[cfg_attr(windows, path = "sys/windows.rs")]
 #[cfg_attr(target_os = "linux", path = "sys/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "sys/macos.rs")]
 pub mod sys;
 #[cfg(windows)]
 pub mod thumbbar;
@@ -20,6 +25,7 @@ use std::sync::Arc;
 
 /// Команды управления воспроизведением от системного медиаплеера (SMTC / MPRIS).
 #[allow(dead_code)]
+#[derive(Clone, Copy)]
 pub enum MediaEvent {
     Play,
     Pause,
@@ -31,6 +37,8 @@ pub enum MediaEvent {
     Volume(f32),
     Repeat(Repeat),
     Shuffle(bool),
+    #[cfg(target_os = "macos")]
+    Like,
     Raise,
     Quit,
 }
@@ -95,10 +103,23 @@ pub fn init_process() {
 pub fn cleanup_tray() {
     #[cfg(windows)]
     tray::remove();
+    #[cfg(target_os = "macos")]
+    {
+        menubar::remove();
+        nowplaying::remove();
+    }
 }
 
-/// Подписаться на команды системного медиаплеера (SMTC на Windows, MPRIS на Linux).
+/// Установить мини-плеер в строке меню macOS.
+#[cfg(target_os = "macos")]
+pub fn install_tray(on_event: impl Fn(MediaEvent) + 'static) {
+    menubar::install(on_event);
+}
+
+/// Подписаться на команды системного медиаплеера.
 pub fn install_media(player: &Player, on_event: impl Fn(MediaEvent) + Send + Sync + 'static) {
+    #[cfg(target_os = "macos")]
+    nowplaying::install(player.clone(), on_event);
     #[cfg(windows)]
     smtc::spawn(player.clone(), move |e| {
         let ev = match e {

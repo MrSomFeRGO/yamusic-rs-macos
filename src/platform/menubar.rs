@@ -1,0 +1,722 @@
+//! Мини-плеер в строке меню macOS.
+
+use block2::RcBlock;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSEvent, NSEventMask,
+    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPopover, NSPopoverBehavior,
+    NSPopoverDelegate, NSStatusBar, NSStatusBarButton, NSStatusItem, NSTextAlignment, NSTextField,
+    NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSVariableStatusItemLength, NSView,
+    NSViewController,
+};
+use objc2_foundation::{
+    NSArray, NSAttributedString, NSData, NSDictionary, NSNotification, NSObject, NSObjectProtocol,
+    NSPoint, NSPointInRect, NSRect, NSRectEdge, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
+    NSTimer, ns_string,
+};
+use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
+use std::time::Instant;
+use yamusic_core::fmt::mmss;
+
+use super::MediaEvent;
+
+const MENU_WIDTH: f64 = 288.0;
+const SEEK_WIDTH: f64 = 180.0;
+const KNOB_RADIUS: f64 = 4.0;
+const TRACK_WIDTH: f64 = SEEK_WIDTH - 2.0 * KNOB_RADIUS;
+const ACTIONS: [MediaEvent; 6] = [
+    MediaEvent::Prev,
+    MediaEvent::PlayPause,
+    MediaEvent::Next,
+    MediaEvent::Like,
+    MediaEvent::Raise,
+    MediaEvent::Quit,
+];
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct MenuTarget;
+
+    unsafe impl NSObjectProtocol for MenuTarget {}
+
+    unsafe impl NSPopoverDelegate for MenuTarget {
+        #[unsafe(method(popoverWillShow:))]
+        fn popover_will_show(&self, _: &NSNotification) {
+            BAR.with(|bar| {
+                let mut bar = bar.borrow_mut();
+                let Some(bar) = bar.as_mut() else { return };
+                bar.stop_tracking();
+                bar.draw_position();
+                let handler = RcBlock::new(|_: NonNull<NSTimer>| {
+                    autoreleasepool(|_| BAR.with(|bar| {
+                        if let Some(bar) = bar.borrow().as_ref().filter(|bar| bar.position.get().playing) {
+                            bar.draw_position();
+                        }
+                    }));
+                });
+                let timer = unsafe {
+                    let timer = NSTimer::timerWithTimeInterval_repeats_block(0.05, true, &handler);
+                    NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+                    timer
+                };
+                bar.timer = Some(timer);
+                // Transient обрабатывает клики в нашем приложении. В фоне следим
+                // также за кликами, которые WindowServer отправляет другим приложениям.
+                let mtm = self.mtm();
+                let button = bar.item.button(mtm);
+                let outside = RcBlock::new(move |event: NonNull<NSEvent>| {
+                    // Событие остаётся живым до завершения блока.
+                    let event = unsafe { event.as_ref() };
+                    let location = event.locationInWindow();
+                    let screen_point = event
+                        .window(mtm)
+                        .map_or(location, |window| window.convertPointToScreen(location));
+                    // Повторный клик по значку обрабатывает toggle.
+                    if button
+                        .as_ref()
+                        .and_then(|button| button.window())
+                        .is_some_and(|window| NSPointInRect(screen_point, window.frame()))
+                    {
+                        return;
+                    }
+                    close_popover();
+                });
+                bar.outside_clicks = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown,
+                    &outside,
+                );
+            });
+        }
+
+        #[unsafe(method(popoverDidShow:))]
+        fn popover_did_show(&self, _: &NSNotification) {
+            let window = BAR.with(|bar| bar.borrow().as_ref().and_then(|bar| bar.actions[0].window()));
+            if let Some(window) = window {
+                window.setAcceptsMouseMovedEvents(true);
+                window.makeKeyWindow();
+            }
+        }
+
+        #[unsafe(method(popoverDidClose:))]
+        fn popover_did_close(&self, _: &NSNotification) {
+            BAR.with(|bar| {
+                if let Some(bar) = bar.borrow_mut().as_mut() {
+                    bar.stop_tracking();
+                }
+            });
+        }
+    }
+
+    impl MenuTarget {
+        #[unsafe(method(toggle:))]
+        fn toggle(&self, button: &NSStatusBarButton) {
+            let Some(popover) = BAR.with(|bar| bar.borrow().as_ref().map(|bar| bar.popover.clone())) else {
+                return;
+            };
+            if popover.isShown() {
+                unsafe { popover.performClose(None) };
+            } else {
+                popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), button, NSRectEdge::MinY);
+            }
+        }
+
+        #[unsafe(method(activate:))]
+        fn activate(&self, sender: &AnyObject) {
+            let Some(button) = sender.downcast_ref::<NSButton>() else { return };
+            let Some(&event) = ACTIONS.get(button.tag() as usize) else { return };
+            let callback = BAR.with(|bar| bar.borrow().as_ref().map(|bar| bar.on_event.clone()));
+            if matches!(event, MediaEvent::Raise | MediaEvent::Quit) {
+                close_popover();
+            }
+            if let Some(callback) = callback {
+                callback(event);
+            }
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    struct ActionButton;
+
+    impl ActionButton {
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _: &NSEvent) {
+            self.set_hover(true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _: &NSEvent) {
+            self.set_hover(false);
+        }
+    }
+);
+
+impl ActionButton {
+    fn set_hover(&self, hovered: bool) {
+        if let Some(layer) = self.layer() {
+            let background = hovered.then(|| NSColor::controlAccentColor().CGColor());
+            layer.setBackgroundColor(background.as_deref());
+        }
+        let tint = if hovered {
+            NSColor::whiteColor()
+        } else {
+            NSColor::labelColor()
+        };
+        let font = NSFont::systemFontOfSize(12.0);
+        let keys = unsafe { [NSForegroundColorAttributeName, NSFontAttributeName] };
+        let attributes = NSDictionary::from_slices(
+            &keys,
+            &[tint.as_ref() as &AnyObject, font.as_ref() as &AnyObject],
+        );
+        let title = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &self.title(),
+                Some(&attributes),
+            )
+        };
+        self.setAttributedTitle(&title);
+        self.setAlignment(NSTextAlignment::Center);
+        self.setContentTintColor(Some(&tint));
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    struct SeekView;
+
+    impl SeekView {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            hit.map(|_| Retained::from(&**self))
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.seek(event, true, false);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.seek(event, false, false);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            self.seek(event, false, true);
+        }
+    }
+);
+
+impl SeekView {
+    fn seek(&self, event: &NSEvent, start: bool, finish: bool) {
+        let x = self.convertPoint_fromView(event.locationInWindow(), None).x;
+        let action = BAR.with(|bar| {
+            let bar = bar.borrow();
+            let bar = bar.as_ref()?;
+            let mut position = bar.position.get();
+            if position.duration <= 0.0 || (!start && bar.drag.get().is_none()) {
+                return None;
+            }
+            let seconds =
+                ((x - KNOB_RADIUS) / TRACK_WIDTH).clamp(0.0, 1.0) as f32 * position.duration;
+            bar.drag.set((!finish).then_some(seconds));
+            if finish {
+                position.seconds = seconds;
+                position.at = Instant::now();
+                bar.position.set(position);
+            }
+            bar.draw_position();
+            finish.then(|| (bar.on_event.clone(), MediaEvent::Seek(seconds)))
+        });
+        if let Some((callback, event)) = action {
+            callback(event);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Position {
+    at: Instant,
+    seconds: f32,
+    duration: f32,
+    playing: bool,
+}
+
+struct MenuBar {
+    item: Retained<NSStatusItem>,
+    _target: Retained<MenuTarget>,
+    popover: Retained<NSPopover>,
+    actions: [Retained<ActionButton>; 2],
+    on_event: std::rc::Rc<dyn Fn(MediaEvent)>,
+    timer: Option<Retained<NSTimer>>,
+    outside_clicks: Option<Retained<AnyObject>>,
+    cover: Retained<NSImageView>,
+    placeholder: Option<Retained<NSImage>>,
+    title: Retained<NSTextField>,
+    artist: Retained<NSTextField>,
+    buttons: [Retained<NSButton>; 4],
+    fill: Retained<NSView>,
+    knob: Retained<NSView>,
+    elapsed: Retained<NSTextField>,
+    duration: Retained<NSTextField>,
+    position: Cell<Position>,
+    drag: Cell<Option<f32>>,
+    shown_second: Cell<u64>,
+}
+
+impl MenuBar {
+    fn stop_tracking(&mut self) {
+        for button in &self.actions {
+            button.set_hover(false);
+        }
+        if let Some(monitor) = self.outside_clicks.take() {
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+        if let Some(timer) = self.timer.take() {
+            timer.invalidate();
+        }
+        self.drag.set(None);
+    }
+
+    fn draw_position(&self) {
+        let Position {
+            at,
+            seconds,
+            duration,
+            playing,
+        } = self.position.get();
+        let seconds = self
+            .drag
+            .get()
+            .unwrap_or_else(|| {
+                seconds
+                    + if playing {
+                        at.elapsed().as_secs_f32()
+                    } else {
+                        0.0
+                    }
+            })
+            .clamp(0.0, duration);
+        let width = if duration > 0.0 {
+            f64::from(seconds / duration) * TRACK_WIDTH
+        } else {
+            0.0
+        };
+        self.fill.setFrameSize(NSSize::new(width, 3.0));
+        self.knob.setFrameOrigin(NSPoint::new(width, 6.0));
+        if self.shown_second.replace(seconds as u64) != seconds as u64 {
+            self.elapsed
+                .setStringValue(&NSString::from_str(&mmss(seconds)));
+        }
+        self.knob.setHidden(duration <= 0.0);
+    }
+}
+
+thread_local! {
+    static BAR: RefCell<Option<MenuBar>> = const { RefCell::new(None) };
+}
+
+fn close_popover() {
+    let popover = BAR.with(|bar| bar.borrow().as_ref().map(|bar| bar.popover.clone()));
+    if let Some(popover) = popover {
+        unsafe { popover.performClose(None) };
+    }
+}
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+}
+
+fn rounded_fill(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    radius: f64,
+    color: &NSColor,
+) -> Retained<NSBox> {
+    let shape = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+    shape.setBoxType(NSBoxType::Custom);
+    shape.setTitlePosition(NSTitlePosition::NoTitle);
+    shape.setBorderWidth(0.0);
+    shape.setCornerRadius(radius);
+    shape.setFillColor(color);
+    shape
+}
+
+fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
+    if !objc2::available!(macos = 11) {
+        return None;
+    }
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        Some(&NSString::from_str(description)),
+    )
+}
+
+fn button_image(button: &NSButton, name: &str, description: &str, fallback: &str, tint: &NSColor) {
+    let image = symbol(name, description).map(|image| {
+        if objc2::available!(macos = 12) {
+            let colors = NSArray::from_slice(&[tint]);
+            let palette = NSImageSymbolConfiguration::configurationWithPaletteColors(&colors);
+            if let Some(colored) = image.imageWithSymbolConfiguration(&palette) {
+                colored.setTemplate(false);
+                return colored;
+            }
+        }
+        image
+    });
+    button.setContentTintColor(Some(tint));
+    button.setTitle(&NSString::from_str(if image.is_some() {
+        ""
+    } else {
+        fallback
+    }));
+    button.setImage(image.as_deref());
+    button.setImagePosition(if image.is_some() {
+        NSCellImagePosition::ImageOnly
+    } else {
+        NSCellImagePosition::NoImage
+    });
+    button.setToolTip(Some(&NSString::from_str(description)));
+}
+
+pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    remove();
+    let status_bar = NSStatusBar::systemStatusBar();
+    let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
+    let target: Retained<MenuTarget> = unsafe { msg_send![MenuTarget::alloc(mtm), init] };
+    let fallback = || {
+        NSImage::initWithData(
+            NSImage::alloc(),
+            &NSData::with_bytes(include_bytes!("../../packaging/icons/32.png")),
+        )
+    };
+    if let Some(button) = item.button(mtm) {
+        if let Some(icon) = symbol("music.note", "Яндекс Музыка").or_else(fallback) {
+            icon.setSize(NSSize::new(16.0, 16.0));
+            icon.setTemplate(true);
+            button.setImage(Some(&icon));
+            button.setImagePosition(NSCellImagePosition::ImageOnly);
+        }
+        button.setToolTip(Some(ns_string!("Яндекс Музыка")));
+        unsafe {
+            button.setTarget(Some(&target));
+            button.setAction(Some(sel!(toggle:)));
+        }
+    }
+
+    let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, MENU_WIDTH, 184.0));
+    let label_color = NSColor::labelColor();
+    let secondary = NSColor::secondaryLabelColor();
+    let muted_fill = NSColor::quaternaryLabelColor();
+
+    let cover_frame = rect(12.0, 120.0, 52.0, 52.0);
+    let cover_background = rounded_fill(mtm, cover_frame, 8.0, &muted_fill);
+    view.addSubview(&cover_background);
+    let cover = NSImageView::initWithFrame(NSImageView::alloc(mtm), cover_frame);
+    cover.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+    cover.setContentTintColor(Some(&secondary));
+    cover.setWantsLayer(true);
+    if let Some(layer) = cover.layer() {
+        layer.setCornerRadius(8.0);
+        layer.setMasksToBounds(true);
+    }
+    let placeholder = symbol("music.note", "Нет обложки").or_else(fallback);
+    if let Some(icon) = &placeholder {
+        icon.setSize(NSSize::new(18.0, 18.0));
+    }
+    view.addSubview(&cover);
+
+    let label = |frame, color: &NSColor| {
+        let field = NSTextField::labelWithString(ns_string!(""), mtm);
+        field.setFrame(frame);
+        field.setMaximumNumberOfLines(1);
+        field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        field.setTextColor(Some(color));
+        view.addSubview(&field);
+        field
+    };
+    let title = label(rect(74.0, 147.0, 168.0, 19.0), &label_color);
+    title.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
+    let artist = label(rect(74.0, 127.0, 168.0, 17.0), &secondary);
+    artist.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+
+    let seek: Retained<SeekView> = unsafe {
+        msg_send![SeekView::alloc(mtm), initWithFrame: rect(54.0, 94.0, SEEK_WIDTH, 20.0)]
+    };
+    seek.setToolTip(Some(ns_string!("Перемотка")));
+    let track = rounded_fill(
+        mtm,
+        rect(KNOB_RADIUS, 8.5, TRACK_WIDTH, 3.0),
+        1.5,
+        &muted_fill,
+    );
+    let fill = rounded_fill(mtm, rect(KNOB_RADIUS, 8.5, 0.0, 3.0), 1.5, &secondary);
+    let knob = rounded_fill(
+        mtm,
+        rect(0.0, 6.0, 2.0 * KNOB_RADIUS, 2.0 * KNOB_RADIUS),
+        KNOB_RADIUS,
+        &label_color,
+    );
+    for part in [&track, &fill, &knob] {
+        seek.addSubview(part);
+    }
+    view.addSubview(&seek);
+    let elapsed = label(rect(12.0, 96.0, 40.0, 15.0), &secondary);
+    let duration = label(rect(236.0, 96.0, 40.0, 15.0), &secondary);
+    duration.setAlignment(NSTextAlignment::Right);
+    let time_font: Retained<NSFont> = unsafe {
+        msg_send![objc2::class!(NSFont), monospacedDigitSystemFontOfSize: 10.0_f64, weight: 0.0_f64]
+    };
+    for field in [&elapsed, &duration] {
+        field.setFont(Some(&time_font));
+        field.setStringValue(ns_string!("00:00"));
+    }
+
+    let configure_button = |button: &NSButton, tag| {
+        button.setBordered(false);
+        button.setTag(tag);
+        unsafe {
+            button.setTarget(Some(&target));
+            button.setAction(Some(sel!(activate:)));
+        }
+        view.addSubview(button);
+    };
+    let button = |tag, frame| {
+        let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
+        configure_button(&button, tag);
+        button
+    };
+    let play_frame = rect(124.0, 46.0, 40.0, 40.0);
+    let play_background = rounded_fill(mtm, play_frame, 20.0, &muted_fill);
+    view.addSubview(&play_background);
+    let buttons = [
+        button(0, rect(70.0, 49.0, 40.0, 34.0)),
+        button(1, play_frame),
+        button(2, rect(178.0, 49.0, 40.0, 34.0)),
+        button(3, rect(246.0, 131.0, 30.0, 30.0)),
+    ];
+    if objc2::available!(macos = 11) {
+        for (i, button) in buttons.iter().enumerate() {
+            let size: f64 = if i == 1 { 18.0 } else { 16.0 };
+            let config: Retained<NSImageSymbolConfiguration> = unsafe {
+                msg_send![objc2::class!(NSImageSymbolConfiguration), configurationWithPointSize: size, weight: 0.4_f64]
+            };
+            button.setSymbolConfiguration(Some(&config));
+        }
+    }
+    button_image(
+        &buttons[0],
+        "backward.fill",
+        "Предыдущий трек",
+        "◀◀",
+        &label_color,
+    );
+    button_image(
+        &buttons[2],
+        "forward.fill",
+        "Следующий трек",
+        "▶▶",
+        &label_color,
+    );
+
+    let separator = NSBox::initWithFrame(NSBox::alloc(mtm), rect(12.0, 34.0, 264.0, 1.0));
+    separator.setBoxType(NSBoxType::Separator);
+    view.addSubview(&separator);
+    let action_inset = 10.0;
+    let action_height = 22.0;
+    let quit_width = 64.0;
+    let actions = [
+        (
+            4,
+            ns_string!("Открыть"),
+            rect(action_inset, 6.0, 92.0, action_height),
+        ),
+        (
+            5,
+            ns_string!("Выход"),
+            rect(
+                MENU_WIDTH - action_inset - quit_width,
+                6.0,
+                quit_width,
+                action_height,
+            ),
+        ),
+    ]
+    .map(|(tag, text, frame)| {
+        let action: Retained<ActionButton> = unsafe {
+            msg_send![ActionButton::alloc(mtm), initWithFrame: frame]
+        };
+        configure_button(&action, tag);
+        action.setWantsLayer(true);
+        if let Some(layer) = action.layer() {
+            layer.setCornerRadius(6.0);
+        }
+        action.setTitle(text);
+        if tag == 4 {
+            if let Some(icon) = symbol("arrow.up.right", "Открыть") {
+                icon.setTemplate(true);
+                icon.setSize(NSSize::new(12.0, 12.0));
+                action.setImage(Some(&icon));
+                action.setImagePosition(NSCellImagePosition::ImageRight);
+                action.setImageHugsTitle(true);
+            } else {
+                action.setTitle(ns_string!("Открыть ↗"));
+            }
+        }
+        action.set_hover(false);
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                action.bounds(),
+                options,
+                Some(&action),
+                None,
+            )
+        };
+        action.addTrackingArea(&area);
+        action
+    });
+
+    let controller = NSViewController::new(mtm);
+    controller.setView(&view);
+    let popover = NSPopover::new(mtm);
+    popover.setBehavior(NSPopoverBehavior::Transient);
+    popover.setAnimates(false);
+    // У AppKit нет публичной настройки стрелки. Проверяем селектор перед вызовом.
+    let hide_anchor = sel!(setShouldHideAnchor:);
+    if popover.respondsToSelector(hide_anchor) {
+        unsafe { msg_send![&popover, setShouldHideAnchor: Bool::YES] }
+    }
+    popover.setContentViewController(Some(&controller));
+    popover.setContentSize(view.frame().size);
+    popover.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+    BAR.with(|bar| {
+        *bar.borrow_mut() = Some(MenuBar {
+            item,
+            _target: target,
+            popover,
+            actions,
+            on_event: std::rc::Rc::new(on_event),
+            timer: None,
+            outside_clicks: None,
+            cover,
+            placeholder,
+            title,
+            artist,
+            buttons,
+            fill: fill.into_super(),
+            knob: knob.into_super(),
+            elapsed,
+            duration,
+            position: Cell::new(Position {
+                at: Instant::now(),
+                seconds: 0.0,
+                duration: 0.0,
+                playing: false,
+            }),
+            drag: Cell::new(None),
+            shown_second: Cell::new(0),
+        })
+    });
+    update(None, "", false, false, None);
+    update_position(0.0, 0.0, false, true);
+}
+
+pub(super) fn update(
+    title: Option<&str>,
+    artist: &str,
+    playing: bool,
+    liked: bool,
+    cover: Option<&NSImage>,
+) {
+    BAR.with(|bar| {
+        let bar = bar.borrow();
+        let Some(bar) = bar.as_ref() else { return };
+        bar.title
+            .setStringValue(&NSString::from_str(title.unwrap_or("Нет трека")));
+        bar.artist.setStringValue(&NSString::from_str(artist));
+        bar.cover.setImage(cover.or(bar.placeholder.as_deref()));
+        let [prev, play, next, like] = &bar.buttons;
+        for button in [prev, next, like] {
+            button.setEnabled(title.is_some());
+        }
+        let play_tint = NSColor::labelColor();
+        if playing {
+            button_image(play, "pause.fill", "Пауза", "Ⅱ", &play_tint);
+        } else {
+            button_image(play, "play.fill", "Воспроизвести", "▶", &play_tint);
+        }
+        if liked {
+            let tint = NSColor::systemRedColor();
+            button_image(like, "heart.fill", "Убрать из любимых", "♥", &tint);
+        } else {
+            let tint = NSColor::secondaryLabelColor();
+            button_image(like, "heart", "Добавить в любимые", "♡", &tint);
+        }
+    });
+}
+
+pub(super) fn update_position(seconds: f32, duration: f32, playing: bool, track_changed: bool) {
+    BAR.with(|bar| {
+        let bar = bar.borrow();
+        let Some(bar) = bar.as_ref() else { return };
+        let duration = if duration.is_finite() {
+            duration.max(0.0)
+        } else {
+            0.0
+        };
+        let seconds = if seconds.is_finite() { seconds } else { 0.0 };
+        if bar.position.get().duration as u64 != duration as u64 {
+            bar.duration
+                .setStringValue(&NSString::from_str(&mmss(duration)));
+        }
+        bar.position.set(Position {
+            at: Instant::now(),
+            seconds,
+            duration,
+            playing,
+        });
+        if track_changed {
+            bar.drag.set(None);
+        }
+        if bar.timer.is_some() {
+            bar.draw_position();
+        }
+    });
+}
+
+pub(super) fn remove() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Some(mut bar) = BAR.with(|bar| bar.borrow_mut().take()) {
+        bar.stop_tracking();
+        bar.popover.setDelegate(None);
+        bar.popover.close();
+        if let Some(button) = bar.item.button(mtm) {
+            unsafe { button.setTarget(None) };
+        }
+        NSStatusBar::systemStatusBar().removeStatusItem(&bar.item);
+    }
+}
