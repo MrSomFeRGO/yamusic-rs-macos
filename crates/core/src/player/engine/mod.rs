@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use rodio::Sink;
 
 use crate::api::{Api, Track};
+use crate::audio::ahead::Playback;
 use crate::audio::decode::Decoded;
 use crate::audio::eq::EqParams;
 use crate::audio::fade::FadeOut;
@@ -59,6 +60,8 @@ pub(super) struct Engine {
     notify: Notify,
     eq: Arc<EqParams>,
     audio: Option<(Output, Sink)>,
+    playback: Arc<Playback>,
+    last_pos: f32,
     fade_out: Arc<FadeOut>,
     fading: Option<Sink>,
     crossfade: Duration,
@@ -118,6 +121,8 @@ impl Engine {
             notify,
             eq,
             audio: None,
+            playback: Arc::default(),
+            last_pos: 0.0,
             #[cfg(windows)]
             out_name: None,
             #[cfg(windows)]
@@ -227,13 +232,14 @@ impl Engine {
     /// Состояние движка → Shared для UI.
     pub(super) fn sync(&mut self) {
         let playing = self.loaded && !self.paused && self.sink().map(|s| !s.is_paused()).unwrap_or(false);
-        let pos = if self.loaded { self.pos() } else { 0.0 };
+        let seeking = self.loaded && self.audio.is_some() && self.playback.seeking();
+        self.last_pos = if self.loaded { self.pos() } else { 0.0 };
         let upcoming = self.q.upcoming(30);
         let mut s = self.shared.lock().unwrap();
         s.playing = playing;
         s.paused = self.paused;
-        if s.seek_request == self.handled_seek || s.track.is_none() {
-            s.position = pos;
+        if s.track.is_none() || (s.seek_request == self.handled_seek && !seeking) {
+            s.position = self.last_pos;
         }
         s.volume = self.volume;
         s.repeat = self.q.repeat;
@@ -244,6 +250,10 @@ impl Engine {
     fn tick(&mut self) {
         #[cfg(windows)]
         self.check_output();
+        if self.loaded && self.audio.is_some() && self.playback.failed() {
+            self.reopen_output(self.last_pos, false);
+            self.error("Не удалось перемотать трек");
+        }
         self.check_broken();
         self.check_stall();
         let playing = self.loaded && !self.paused;
@@ -540,7 +550,7 @@ impl Engine {
                 if self.loaded {
                     if let Some(s) = self.sink() {
                         if let Err(e) = s.try_seek(Duration::from_secs_f32(sec.max(0.0))) {
-                            log(format!("seek: {e:?}"));
+                            log(format!("не удалось перемотать трек: {e:?}"));
                         }
                     } else if self.held_pos.is_some() {
                         self.held_pos = Some(sec.max(0.0));

@@ -1,5 +1,6 @@
 //! Аудиовыход движка: устройство, громкость, кроссфейд, зависания и восстановление.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,10 @@ const STALL_LIMIT: Duration = Duration::from_secs(3);
 /// Если выход снова сломался быстрее этого, не переоткрываем его, а ставим паузу до Play.
 const BROKEN_AGAIN: Duration = Duration::from_secs(30);
 
+fn music_position(pos: Duration, silent_frames: u64, rate: u32) -> f32 {
+    (pos.as_secs_f64() - silent_frames as f64 / f64::from(rate)).max(0.0) as f32
+}
+
 impl Engine {
     pub(super) fn sink(&self) -> Option<&Sink> {
         self.audio.as_ref().map(|(_, s)| s)
@@ -117,11 +122,17 @@ impl Engine {
         self.fade_out = Arc::default();
         let rate = self.audio.as_ref().map_or_else(|| src.sample_rate(), |(out, _)| out.sample_rate());
         let eq = Eq::new(src, self.eq.clone());
-        Fade::new(Ahead::new(eq, rate), fade_in, self.fade_out.clone())
+        let ahead = Ahead::new(eq, rate);
+        self.playback = ahead.playback.clone();
+        self.last_pos = 0.0;
+        Fade::new(ahead, fade_in, self.fade_out.clone())
     }
 
     pub(super) fn crossfade_due(&self) -> bool {
         if self.crossfade.is_zero() || !self.loaded || self.paused || self.fading.is_some() || self.q.repeat == Repeat::One {
+            return false;
+        }
+        if self.playback.seeking() {
             return false;
         }
         if self.current_buf.as_ref().is_some_and(|buf| !buf.done() || buf.error().is_some()) {
@@ -147,10 +158,12 @@ impl Engine {
     }
 
     pub(super) fn pos(&self) -> f32 {
-        match self.sink() {
-            Some(s) => s.get_pos().as_secs_f32(),
-            None => self.held_pos.unwrap_or(0.0),
+        let Some((out, sink)) = &self.audio else { return self.held_pos.unwrap_or(0.0) };
+        // rodio уже показывает цель перемотки, пока декодер ещё ждёт данные.
+        if self.playback.seeking() {
+            return self.last_pos;
         }
+        music_position(sink.get_pos(), self.playback.silence.load(Ordering::Relaxed), out.sample_rate())
     }
 
     #[cfg(windows)]
@@ -172,6 +185,7 @@ impl Engine {
         let pos = self.pos();
         let playing = self.loaded
             && !self.paused
+            && !self.playback.seeking()
             && self.current_buf.as_ref().is_some_and(|b| b.done())
             && self.sink().is_some_and(|s| !s.empty());
         if !playing || pos != self.stall.0 {
@@ -197,7 +211,7 @@ impl Engine {
         self.reopen_output(pos, !again);
     }
 
-    fn reopen_output(&mut self, pos: f32, available: bool) {
+    pub(super) fn reopen_output(&mut self, pos: f32, available: bool) {
         self.audio = None;
         self.fading = None;
         #[cfg(windows)]
@@ -227,13 +241,18 @@ impl Engine {
         }
         let Ok(src) = Decoded::open(buf.reader()) else { return false };
         let src = self.source(src, Duration::ZERO);
+        self.last_pos = pos;
         let (vol, paused) = (self.gain(), self.paused);
         let Some(sink) = self.sink() else { return false };
         sink.pause();
         sink.set_volume(vol);
         sink.append(src);
-        if let Err(e) = sink.try_seek(Duration::from_secs_f32(pos)) {
-            log(format!("seek: {e:?}"));
+        if pos > 0.0 {
+            if let Err(e) = sink.try_seek(Duration::from_secs_f32(pos)) {
+                log(format!("не удалось перемотать трек: {e:?}"));
+                self.audio = None;
+                return false;
+            }
         }
         if !paused {
             sink.play();
@@ -250,4 +269,25 @@ impl Engine {
         self.loaded = false;
         self.held_pos = None;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn position_excludes_underrun_until_seek() {
+    let (release, wait) = std::sync::mpsc::channel();
+    let samples = rodio::buffer::SamplesBuffer::new(2, 48_000, vec![0.5; 9600]);
+    let source = samples.periodic_access(Duration::from_secs(1), move |_| {
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
+    let ahead = Ahead::new(source, 48_000);
+    let playback = ahead.playback.clone();
+    let mut tracked = ahead.track_position();
+    assert_eq!(tracked.by_ref().take(960).count(), 960);
+    let silence = playback.silence.load(Ordering::Relaxed);
+    assert_eq!(silence, 480);
+    assert_eq!(music_position(tracked.get_pos(), silence, 48_000), 0.0);
+    assert_eq!(music_position(Duration::from_millis(110), silence, 48_000), 0.1);
+    tracked.try_seek(Duration::from_millis(50)).unwrap();
+    assert_eq!(music_position(tracked.get_pos(), playback.silence.load(Ordering::Relaxed), 48_000), 0.05);
+    release.send(()).unwrap();
 }
