@@ -268,9 +268,16 @@ pub(super) fn reveal(ui: &AppWindow) {
     let first = !ui.window().is_visible();
     #[cfg(not(target_os = "macos"))]
     let first = !sys::created(ui.window());
-    if let Err(e) = ui.show() {
-        log(format!("окно не показалось: {e}"));
-        return;
+    // Окно могло остаться на другом рабочем столе (Space): AppKit переносит его на текущий,
+    // только если `MoveToActiveSpace` выставлен до показа.
+    #[cfg(target_os = "macos")]
+    sys::prepare_reveal(ui.window());
+    // Свёрнутое окно для Slint уже показано. Повторный show() может сбросить запрос кадра.
+    if !cfg!(target_os = "macos") || first {
+        if let Err(e) = ui.show() {
+            log(format!("окно не показалось: {e}"));
+            return;
+        }
     }
     finish_reveal(ui.as_weak(), first, 0);
 }
@@ -1037,7 +1044,15 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
             // Кадры, нарисованные до того, как окно показано и растянуто, теряются (i3 — #87,
             // Windows под нагрузкой при открытии из трея — #194), а Slint дорисовывает только
             // изменившееся: окно оставалось пустым кусками. Ждём, пока окно сменит размер или станет видно.
-            WindowEvent::Occluded(false) | WindowEvent::Focused(true) | WindowEvent::Resized(_) => {
+            WindowEvent::Occluded(false) | WindowEvent::Focused(true) => {
+                // На macOS Slint рисует при Occluded(false), только если кадр уже запрошен.
+                if cfg!(target_os = "macos") {
+                    _w.request_redraw();
+                }
+                Timer::single_shot(Duration::from_millis(150), || with_ctx(|c| full_repaint(&c.ui())));
+                EventResult::Propagate
+            }
+            WindowEvent::Resized(_) => {
                 Timer::single_shot(Duration::from_millis(150), || with_ctx(|c| full_repaint(&c.ui())));
                 EventResult::Propagate
             }

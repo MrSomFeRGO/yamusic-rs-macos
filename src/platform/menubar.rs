@@ -5,7 +5,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSEvent, NSEventMask,
+    NSApplication, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSEvent, NSEventMask,
     NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
     NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPopover, NSPopoverBehavior,
     NSPopoverDelegate, NSStatusBar, NSStatusBarButton, NSStatusItem, NSTextAlignment, NSTextField,
@@ -129,6 +129,16 @@ define_class!(
         fn activate(&self, sender: &AnyObject) {
             let Some(button) = sender.downcast_ref::<NSButton>() else { return };
             let Some(&event) = ACTIONS.get(button.tag() as usize) else { return };
+            // На macOS 14+ кооперативная активация срабатывает только синхронно внутри клика.
+            if matches!(event, MediaEvent::Raise) {
+                let app = NSApplication::sharedApplication(self.mtm());
+                if objc2::available!(macos = 14) {
+                    app.activate();
+                } else {
+                    #[allow(deprecated)]
+                    app.activateIgnoringOtherApps(true);
+                }
+            }
             let callback = BAR.with(|bar| bar.borrow().as_ref().map(|bar| bar.on_event.clone()));
             if matches!(event, MediaEvent::Raise | MediaEvent::Quit) {
                 close_popover();

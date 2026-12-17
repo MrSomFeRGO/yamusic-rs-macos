@@ -6,7 +6,7 @@ use objc2::{sel, AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSApplicationTerminateReply, NSImage, NSModalResponseOK, NSOpenPanel, NSScreen, NSView, NSWindow,
-    NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
+    NSWindowCollectionBehavior, NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
@@ -23,6 +23,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 use yamusic_core::api::types::Res;
 
 pub(super) const APP_ID: &str = "io.github.spolzermod.yamusic-rs";
@@ -72,6 +73,8 @@ static APP_ACTIONS: OnceLock<ApplicationActions> = OnceLock::new();
 thread_local! {
     static TERMINATION_PENDING: Cell<bool> = const { Cell::new(false) };
     static FULLSCREEN_OBSERVERS: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_SPACE_BEHAVIOR: RefCell<Option<NSWindowCollectionBehavior>> = const { RefCell::new(None) };
+    static ACTIVE_SPACE_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
 pub fn reply_to_termination() {
@@ -140,6 +143,62 @@ pub fn created(w: &slint::Window) -> bool {
     window(w).is_some()
 }
 
+/// Окно должно появляться на текущем рабочем столе (Space), а не на том, где его закрыли.
+/// AppKit переносит окно в момент вывода вперёд, поэтому поведение временно выставляется заранее,
+/// а затем исходное значение возвращается (паттерн Chromium).
+fn move_to_active_space(w: &NSWindow) -> bool {
+    // В нативном полноэкранном режиме у окна собственный Space, и поведение менять нельзя.
+    if w.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        return false;
+    }
+    let behavior = w.collectionBehavior();
+    ACTIVE_SPACE_BEHAVIOR.with(|saved| {
+        let mut saved = saved.borrow_mut();
+        // Несколько показов подряд не должны затереть исходное поведение временным.
+        if saved.is_none() {
+            *saved = Some(behavior);
+        }
+    });
+    // `CanJoinAllSpaces` и `MoveToActiveSpace` взаимоисключающие, AppKit проверяет это.
+    let wanted = (behavior - NSWindowCollectionBehavior::CanJoinAllSpaces)
+        | NSWindowCollectionBehavior::MoveToActiveSpace;
+    if wanted != behavior {
+        w.setCollectionBehavior(wanted);
+    }
+    true
+}
+
+fn restore_active_space_later(w: &Retained<NSWindow>) {
+    let window = w.clone();
+    let generation = ACTIVE_SPACE_GENERATION.with(|generation| {
+        let next = generation.get().wrapping_add(1);
+        generation.set(next);
+        next
+    });
+    slint::Timer::single_shot(Duration::from_millis(120), move || {
+        if ACTIVE_SPACE_GENERATION.with(|generation| generation.get()) != generation {
+            return;
+        }
+        // В fullscreen окно живёт на собственном Space; исходное поведение вернём позже.
+        if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            return;
+        }
+        let saved = ACTIVE_SPACE_BEHAVIOR.with(|saved| saved.borrow_mut().take());
+        if let Some(behavior) = saved {
+            window.setCollectionBehavior(behavior);
+        }
+    });
+}
+
+/// Подготовить окно к показу из трея: оно должно открыться на текущем рабочем столе.
+pub fn prepare_reveal(w: &slint::Window) {
+    if let Some(w) = window(w) {
+        if move_to_active_space(&w) {
+            restore_active_space_later(&w);
+        }
+    }
+}
+
 pub fn prepare(w: &slint::Window) {
     set_dark_titlebar(w, !system_light_theme());
     let Some(mtm) = MainThreadMarker::new() else { return };
@@ -169,16 +228,22 @@ pub fn set_dark_titlebar(w: &slint::Window, dark: bool) {
 
 pub fn raise(w: &slint::Window) {
     let (Some(mtm), Some(w)) = (MainThreadMarker::new(), window(w)) else { return };
+    let temporary_space = move_to_active_space(&w);
     if w.isMiniaturized() {
         w.deminiaturize(None);
     }
-    w.makeKeyAndOrderFront(None);
     let app = NSApplication::sharedApplication(mtm);
     if objc2::available!(macos = 14) {
         app.activate();
     } else {
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
+    }
+    w.makeKeyAndOrderFront(None);
+    // Поверх окон других приложений, даже если система не отдала активацию.
+    w.orderFrontRegardless();
+    if temporary_space {
+        restore_active_space_later(&w);
     }
 }
 
