@@ -29,10 +29,36 @@ impl<'a> AppInfo<'a> {
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
+    pub notes: String,
     /// Страница релиза на GitHub (или ссылка на APK для Android).
     pub page: String,
     /// Exe на Windows или ZIP на macOS: адрес, размер и SHA-256.
     pub exe: Option<(String, u64, String)>,
+}
+
+fn format_bytes(bytes: u64) -> (String, &'static str) {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    let (unit, label) = if bytes < MB { (KB, "КБ") } else { (MB, "МБ") };
+    let amount = bytes as f64 / unit as f64;
+    (format!("{amount:.1}").replace('.', ","), label)
+}
+
+/// Доля скачанного и подпись для плашки обновления. Доля −1 означает неизвестный размер.
+pub fn format_progress(downloaded: u64, total: u64) -> (f32, String) {
+    if total == 0 {
+        let (amount, unit) = format_bytes(downloaded);
+        return (-1.0, format!("{amount} {unit}"));
+    }
+    if downloaded >= total {
+        return (1.0, "Проверка и установка…".into());
+    }
+    let percent = u128::from(downloaded) * 100 / u128::from(total);
+    let fraction = ((downloaded as f64 / total as f64) as f32).min(1.0_f32.next_down());
+    let (amount, unit) = format_bytes(downloaded);
+    let (size, total_unit) = format_bytes(total);
+    let amount = if unit == total_unit { amount } else { format!("{amount} {unit}") };
+    (fraction, format!("{percent}% · {amount} из {size} {total_unit}"))
 }
 
 /// Страница GitHub Release с изменениями в новой версии.
@@ -138,6 +164,10 @@ pub fn check(app: AppInfo<'_>) -> Result<Option<Release>, String> {
         return Err(format!("GitHub: HTTP {}", resp.status()));
     }
     let v: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
+    parse_release(&v, app)
+}
+
+fn parse_release(v: &serde_json::Value, app: AppInfo<'_>) -> Result<Option<Release>, String> {
     let tag = v.get("tag_name").and_then(|t| t.as_str()).ok_or("в релизе нет версии")?;
     #[cfg(target_os = "macos")]
     let Some(version) = macos_update(tag, app.version) else { return Ok(None) };
@@ -152,9 +182,9 @@ pub fn check(app: AppInfo<'_>) -> Result<Option<Release>, String> {
         tag.trim_start_matches('v')
     };
     let exe = if cfg!(target_os = "macos") {
-        install_asset(&v, "yamusic-rs-macos-universal.zip")
+        install_asset(v, "yamusic-rs-macos-universal.zip")
     } else if cfg!(windows) {
-        install_asset(&v, &format!("{}.exe", app.name))
+        install_asset(v, &format!("{}.exe", app.name))
     } else {
         None
     };
@@ -167,11 +197,12 @@ pub fn check(app: AppInfo<'_>) -> Result<Option<Release>, String> {
         .and_then(|a| a.get("browser_download_url")?.as_str());
     Ok(Some(Release {
         version: version.to_string(),
+        notes: crate::changelog::extract_release_notes(v.get("body").and_then(|b| b.as_str()).unwrap_or_default()),
         // Страницу откроет браузер системы: адрес из ответа берём, только если это https.
         page: apk
             .or_else(|| v.get("html_url").and_then(|u| u.as_str()))
             .and_then(crate::api::client::browser_url)
-            .unwrap_or_else(|| repository.to_string()),
+            .unwrap_or_else(|| app.release_repository().to_string()),
         exe,
     }))
 }
@@ -179,6 +210,36 @@ pub fn check(app: AppInfo<'_>) -> Result<Option<Release>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress() {
+        let mb = 1024 * 1024;
+        assert_eq!(format_progress(1024, 0), (-1.0, "1,0 КБ".into()));
+        assert_eq!(format_progress(0, 0), (-1.0, "0,0 КБ".into()));
+        assert_eq!(format_progress(13 * mb, 26 * mb), (0.5, "50% · 13,0 из 26,0 МБ".into()));
+        assert_eq!(format_progress(12 * mb + 3 * mb / 8, 26 * mb + 5 * mb / 16).1, "47% · 12,4 из 26,3 МБ");
+        assert_eq!(format_progress(mb / 2, mb), (0.5, "50% · 512,0 КБ из 1,0 МБ".into()));
+        assert_eq!(format_progress(1024, 4096), (0.25, "25% · 1,0 из 4,0 КБ".into()));
+        assert_eq!(format_progress(mb, mb), (1.0, "Проверка и установка…".into()));
+        assert_eq!(format_progress(mb + 1, mb), (1.0, "Проверка и установка…".into()));
+        let (fraction, detail) = format_progress(u64::MAX - 1, u64::MAX);
+        assert!(fraction < 1.0);
+        assert!(detail.starts_with("99% · "));
+    }
+
+    #[test]
+    fn release_body() {
+        let app = AppInfo { name: "yamusic-rs", version: "1.2.1", repository: "https://github.com/SpolzerMod/yamusic-rs" };
+        let tag = if cfg!(target_os = "macos") { "macos-v1.2.2-1" } else { "v1.2.2" };
+        let mut json = serde_json::json!({"tag_name": tag});
+        assert!(parse_release(&json, app).unwrap().unwrap().notes.is_empty());
+        json["body"] = serde_json::json!(null);
+        assert!(parse_release(&json, app).unwrap().unwrap().notes.is_empty());
+        json["body"] = serde_json::json!("## macOS\nИнструкция по установке");
+        assert!(parse_release(&json, app).unwrap().unwrap().notes.is_empty());
+        json["body"] = serde_json::json!("<!-- yamusic:changelog:start -->\n## [1.2.2-1]\n\n- Исправление\n<!-- yamusic:changelog:end -->\n\n## macOS");
+        assert_eq!(parse_release(&json, app).unwrap().unwrap().notes, "## [1.2.2-1]\n\n- Исправление");
+    }
 
     #[test]
     fn macos_asset() {

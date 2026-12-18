@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod audio;
+pub mod changelog;
 pub mod config;
 pub mod data;
 pub mod fmt;

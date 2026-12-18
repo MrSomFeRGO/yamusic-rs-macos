@@ -101,7 +101,7 @@ impl Engine {
     pub(super) fn play_loaded(&mut self, (buf, src, format): Audio) {
         let Some(t) = self.q.current.clone() else { return };
         if !self.ensure_audio() {
-            self.error("Не найдено аудиоустройство");
+            self.error(super::output::NO_OUTPUT);
             self.sh().loading = false;
             return;
         }
