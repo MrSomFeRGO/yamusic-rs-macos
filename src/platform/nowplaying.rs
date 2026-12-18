@@ -13,7 +13,7 @@ use objc2_media_player::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ptr::NonNull;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use yamusic_core::api::Track;
 use yamusic_core::config::log;
@@ -55,6 +55,7 @@ define_class!(
 );
 
 struct Session {
+    player: Player,
     timer: Retained<NSTimer>,
     commands: Vec<(Retained<MPRemoteCommand>, Retained<AnyObject>)>,
 }
@@ -112,8 +113,9 @@ pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Syn
         .collect()
     };
 
+    let tick_player = player.clone();
     let tick = move || {
-        autoreleasepool(|_| UPDATE.with(|update| update.borrow_mut().tick(&player)));
+        autoreleasepool(|_| UPDATE.with(|update| update.borrow_mut().tick(&tick_player)));
     };
     tick();
     let handler = RcBlock::new(move |_: NonNull<NSTimer>| {
@@ -129,7 +131,18 @@ pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Syn
         run_loop.addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
         timer
     };
-    SESSION.with(|session| *session.borrow_mut() = Some(Session { timer, commands }));
+    SESSION.with(|session| *session.borrow_mut() = Some(Session { player, timer, commands }));
+}
+
+pub(super) fn dock_state() -> (bool, bool, bool) {
+    SESSION.with(|session| {
+        let session = session.borrow();
+        let Some(session) = session.as_ref() else { return (false, false, false) };
+        let state = session.player.state();
+        let has_track = state.track.is_some();
+        let liked = state.track.as_ref().is_some_and(|t| session.player.is_liked(&t.id));
+        (has_track, has_track && state.playing, liked)
+    })
 }
 
 pub(super) fn remove() {
@@ -165,7 +178,7 @@ struct Update {
     cover_url: Option<String>,
     cover: Option<Cover>,
     cover_requested: bool,
-    pending: Option<(String, mpsc::Receiver<Option<Vec<u8>>>)>,
+    pending: Option<mpsc::Receiver<Option<Vec<u8>>>>,
     cache: VecDeque<(String, Cover)>,
 }
 
@@ -275,41 +288,41 @@ impl Update {
 
     fn update_cover(&mut self, track: Option<&Track>, changed: bool) -> bool {
         if changed {
+            // У каждого запроса свой канал. После смены URL старый результат уже некому принять.
+            self.pending = None;
             self.cover = None;
             self.cover_requested = false;
             self.cover_url = track.and_then(|t| t.cover_url(400));
         }
-        if let Some((url, rx)) = self.pending.take() {
-            match rx.try_recv() {
-                Ok(data) => {
-                    self.cover_requested |= self.cover_url.as_ref() == Some(&url);
-                    if let Some(cover) = data.as_deref().and_then(Cover::new) {
-                        self.cache.push_front((url, cover));
-                        self.cache.truncate(4);
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => self.pending = Some((url, rx)),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.cover_requested |= self.cover_url.as_ref() == Some(&url)
-                }
-            }
-        }
         let Some(url) = self.cover_url.as_ref().filter(|_| self.cover.is_none()) else {
             return changed;
         };
+        if let Some(rx) = self.pending.take() {
+            match rx.try_recv() {
+                Ok(data) => {
+                    if let Some(cover) = data.as_deref().and_then(Cover::new) {
+                        self.cache.push_front((url.clone(), cover));
+                        self.cache.truncate(4);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => self.pending = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         if let Some((_, cover)) = self.cache.iter().find(|(cached, _)| cached == url) {
             self.cover = Some(cover.clone());
             return true;
         }
         // После ошибки повторяем запрос при следующем переходе на обложку.
-        if self.pending.is_none() && !self.cover_requested {
+        if !self.cover_requested {
             self.cover_requested = true;
             let (tx, rx) = mpsc::channel();
             let download = url.clone();
             match std::thread::Builder::new()
                 .name("now-playing-cover".into())
                 .spawn(move || {
-                    let bytes = reqwest::blocking::Client::new()
+                    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+                    let bytes = CLIENT.get_or_init(reqwest::blocking::Client::new)
                         .get(download)
                         .timeout(Duration::from_secs(10))
                         .send()
@@ -318,7 +331,7 @@ impl Update {
                         .and_then(|response| response.bytes().ok());
                     let _ = tx.send(bytes.map(|bytes| bytes.to_vec()));
                 }) {
-                Ok(_) => self.pending = Some((url.clone(), rx)),
+                Ok(_) => self.pending = Some(rx),
                 Err(e) => log(format!("Now Playing: не запустилась загрузка обложки: {e}")),
             }
         }

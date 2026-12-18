@@ -7,7 +7,7 @@ use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 use objc2_app_kit::{
     NSApplication, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSEvent, NSEventMask,
     NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPopover, NSPopoverBehavior,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSPopover, NSPopoverBehavior,
     NSPopoverDelegate, NSStatusBar, NSStatusBarButton, NSStatusItem, NSTextAlignment, NSTextField,
     NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSVariableStatusItemLength, NSView,
     NSViewController,
@@ -22,7 +22,7 @@ use std::ptr::NonNull;
 use std::time::Instant;
 use yamusic_core::fmt::mmss;
 
-use super::MediaEvent;
+use super::{MediaEvent, nowplaying};
 
 const MENU_WIDTH: f64 = 288.0;
 const SEEK_WIDTH: f64 = 180.0;
@@ -52,19 +52,6 @@ define_class!(
                 let Some(bar) = bar.as_mut() else { return };
                 bar.stop_tracking();
                 bar.draw_position();
-                let handler = RcBlock::new(|_: NonNull<NSTimer>| {
-                    autoreleasepool(|_| BAR.with(|bar| {
-                        if let Some(bar) = bar.borrow().as_ref().filter(|bar| bar.position.get().playing) {
-                            bar.draw_position();
-                        }
-                    }));
-                });
-                let timer = unsafe {
-                    let timer = NSTimer::timerWithTimeInterval_repeats_block(0.05, true, &handler);
-                    NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
-                    timer
-                };
-                bar.timer = Some(timer);
                 // Transient обрабатывает клики в нашем приложении. В фоне следим
                 // также за кликами, которые WindowServer отправляет другим приложениям.
                 let mtm = self.mtm();
@@ -95,7 +82,12 @@ define_class!(
 
         #[unsafe(method(popoverDidShow:))]
         fn popover_did_show(&self, _: &NSNotification) {
-            let window = BAR.with(|bar| bar.borrow().as_ref().and_then(|bar| bar.actions[0].window()));
+            let window = BAR.with(|bar| {
+                let mut bar = bar.borrow_mut();
+                let bar = bar.as_mut()?;
+                bar.update_timer();
+                bar.actions[0].window()
+            });
             if let Some(window) = window {
                 window.setAcceptsMouseMovedEvents(true);
                 window.makeKeyWindow();
@@ -127,8 +119,14 @@ define_class!(
 
         #[unsafe(method(activate:))]
         fn activate(&self, sender: &AnyObject) {
-            let Some(button) = sender.downcast_ref::<NSButton>() else { return };
-            let Some(&event) = ACTIONS.get(button.tag() as usize) else { return };
+            let tag = if let Some(button) = sender.downcast_ref::<NSButton>() {
+                button.tag()
+            } else if let Some(item) = sender.downcast_ref::<NSMenuItem>() {
+                item.tag()
+            } else {
+                return;
+            };
+            let Some(&event) = ACTIONS.get(tag as usize) else { return };
             // На macOS 14+ кооперативная активация срабатывает только синхронно внутри клика.
             if matches!(event, MediaEvent::Raise) {
                 let app = NSApplication::sharedApplication(self.mtm());
@@ -171,11 +169,11 @@ define_class!(
 impl ActionButton {
     fn set_hover(&self, hovered: bool) {
         if let Some(layer) = self.layer() {
-            let background = hovered.then(|| NSColor::controlAccentColor().CGColor());
+            let background = hovered.then(|| NSColor::selectedContentBackgroundColor().CGColor());
             layer.setBackgroundColor(background.as_deref());
         }
         let tint = if hovered {
-            NSColor::whiteColor()
+            NSColor::alternateSelectedControlTextColor()
         } else {
             NSColor::labelColor()
         };
@@ -269,7 +267,8 @@ struct Position {
 
 struct MenuBar {
     item: Retained<NSStatusItem>,
-    _target: Retained<MenuTarget>,
+    target: Retained<MenuTarget>,
+    dock_menu: Option<Retained<NSMenu>>,
     popover: Retained<NSPopover>,
     actions: [Retained<ActionButton>; 2],
     on_event: std::rc::Rc<dyn Fn(MediaEvent)>,
@@ -290,6 +289,27 @@ struct MenuBar {
 }
 
 impl MenuBar {
+    fn update_timer(&mut self) {
+        if !self.popover.isShown() || !self.position.get().playing {
+            if let Some(timer) = self.timer.take() {
+                timer.invalidate();
+            }
+        } else if self.timer.is_none() {
+            let handler = RcBlock::new(|_: NonNull<NSTimer>| {
+                autoreleasepool(|_| BAR.with(|bar| {
+                    if let Some(bar) = bar.borrow().as_ref() {
+                        bar.draw_position();
+                    }
+                }));
+            });
+            self.timer = Some(unsafe {
+                let timer = NSTimer::timerWithTimeInterval_repeats_block(0.05, true, &handler);
+                NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+                timer
+            });
+        }
+    }
+
     fn stop_tracking(&mut self) {
         for button in &self.actions {
             button.set_hover(false);
@@ -624,7 +644,8 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
     BAR.with(|bar| {
         *bar.borrow_mut() = Some(MenuBar {
             item,
-            _target: target,
+            target,
+            dock_menu: None,
             popover,
             actions,
             on_event: std::rc::Rc::new(on_event),
@@ -689,8 +710,8 @@ pub(super) fn update(
 
 pub(super) fn update_position(seconds: f32, duration: f32, playing: bool, track_changed: bool) {
     BAR.with(|bar| {
-        let bar = bar.borrow();
-        let Some(bar) = bar.as_ref() else { return };
+        let mut bar = bar.borrow_mut();
+        let Some(bar) = bar.as_mut() else { return };
         let duration = if duration.is_finite() {
             duration.max(0.0)
         } else {
@@ -710,10 +731,51 @@ pub(super) fn update_position(seconds: f32, duration: f32, playing: bool, track_
         if track_changed {
             bar.drag.set(None);
         }
-        if bar.timer.is_some() {
+        bar.update_timer();
+        if bar.popover.isShown() {
             bar.draw_position();
         }
     });
+}
+
+pub(super) fn dock_menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
+    let (has_track, playing, liked) = nowplaying::dock_state();
+    BAR.with(|bar| {
+        let mut bar = bar.borrow_mut();
+        let bar = bar.as_mut()?;
+        let menu = bar.dock_menu.get_or_insert_with(|| {
+            let menu = NSMenu::new(mtm);
+            menu.setAutoenablesItems(false);
+            for (tag, title) in [
+                (1, ns_string!("Воспроизвести")),
+                (2, ns_string!("Следующий трек")),
+                (0, ns_string!("Предыдущий трек")),
+                (3, ns_string!("Нравится")),
+                (4, ns_string!("Открыть окно")),
+            ] {
+                if tag == 4 {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                }
+                let item = unsafe {
+                    menu.addItemWithTitle_action_keyEquivalent(title, Some(sel!(activate:)), ns_string!(""))
+                };
+                item.setTag(tag);
+                unsafe { item.setTarget(Some(&bar.target)) };
+            }
+            menu
+        });
+        for item in menu.itemArray().iter() {
+            match item.tag() {
+                1 => item.setTitle(if playing { ns_string!("Пауза") } else { ns_string!("Воспроизвести") }),
+                3 => {
+                    item.setTitle(if liked { ns_string!("Убрать лайк") } else { ns_string!("Нравится") });
+                    item.setEnabled(has_track);
+                }
+                _ => {}
+            }
+        }
+        Some(menu.clone())
+    })
 }
 
 pub(super) fn remove() {
@@ -722,6 +784,9 @@ pub(super) fn remove() {
     };
     if let Some(mut bar) = BAR.with(|bar| bar.borrow_mut().take()) {
         bar.stop_tracking();
+        if let Some(menu) = bar.dock_menu.take() {
+            menu.removeAllItems();
+        }
         bar.popover.setDelegate(None);
         bar.popover.close();
         if let Some(button) = bar.item.button(mtm) {

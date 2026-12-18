@@ -5,12 +5,12 @@ use objc2::runtime::{AnyObject, Bool, Imp, NSObjectProtocol, ProtocolObject, Sel
 use objc2::{sel, AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSApplicationTerminateReply, NSImage, NSModalResponseOK, NSOpenPanel, NSScreen, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSApplication, NSApplicationTerminateReply, NSImage, NSMenu, NSModalResponseOK, NSOpenPanel, NSScreen, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowDidExitFullScreenNotification, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWindowWillEnterFullScreenNotification,
 };
 use objc2_foundation::{
-    NSArray, NSActivityOptions, NSBundle, NSData, NSHomeDirectory, NSLocale, NSProcessInfo,
+    ns_string, NSArray, NSActivityOptions, NSBundle, NSData, NSHomeDirectory, NSLocale, NSProcessInfo,
     NSNotificationCenter, NSString, NSURL,
 };
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -111,6 +111,12 @@ pub fn bind_application(reopen: fn(), quit: fn()) {
         NSApplicationTerminateReply::TerminateNow
     }
 
+    extern "C" fn dock_menu(_: &AnyObject, _: Sel, _: &NSApplication) -> *mut NSMenu {
+        MainThreadMarker::new()
+            .and_then(super::menubar::dock_menu)
+            .map_or(std::ptr::null_mut(), Retained::autorelease_return)
+    }
+
     // В winit 0.30 этих методов нет. Дополняем его делегат, сохраняя все его обработчики.
     let object: &AnyObject = delegate.as_ref();
     let class = std::ptr::from_ref(object.class()).cast_mut();
@@ -122,6 +128,9 @@ pub fn bind_application(reopen: fn(), quit: fn()) {
         objc2::ffi::class_addMethod(class, sel!(applicationShouldTerminate:),
             std::mem::transmute::<extern "C" fn(&AnyObject, Sel, &NSApplication) -> NSApplicationTerminateReply, Imp>(should_terminate),
             c"Q@:@".as_ptr());
+        objc2::ffi::class_addMethod(class, sel!(applicationDockMenu:),
+            std::mem::transmute::<extern "C" fn(&AnyObject, Sel, &NSApplication) -> *mut NSMenu, Imp>(dock_menu),
+            c"@@:@".as_ptr());
         // AppKit запоминает, какие методы есть у делегата, при его установке.
         app.setDelegate(None);
         app.setDelegate(Some(&delegate));
@@ -261,8 +270,8 @@ pub fn is_minimized(w: &slint::Window) -> bool {
     window(w).is_some_and(|w| w.isMiniaturized())
 }
 
-pub fn watch_native_fullscreen(w: &slint::Window, changed: fn(bool)) {
-    let Some(w) = window(w) else { return };
+pub fn watch_native_fullscreen(w: &slint::Window, changed: fn(bool)) -> bool {
+    let Some(w) = window(w) else { return false };
     let center = NSNotificationCenter::defaultCenter();
     FULLSCREEN_OBSERVERS.with(|observers| {
         let mut observers = observers.borrow_mut();
@@ -270,10 +279,15 @@ pub fn watch_native_fullscreen(w: &slint::Window, changed: fn(bool)) {
             unsafe { center.removeObserver(observer.as_ref()) };
         }
         for (name, fullscreen) in unsafe {
-            [(NSWindowDidEnterFullScreenNotification, true), (NSWindowDidExitFullScreenNotification, false)]
+            [
+                (NSWindowWillEnterFullScreenNotification, true),
+                (NSWindowDidExitFullScreenNotification, false),
+                (ns_string!("NSWindowDidFailToEnterFullScreenNotification"), false),
+                (ns_string!("NSWindowDidFailToExitFullScreenNotification"), true),
+            ]
         } {
             let block = block2::RcBlock::new(move |_| {
-                let _ = slint::invoke_from_event_loop(move || changed(fullscreen));
+                changed(fullscreen);
             });
             // Уведомления относятся только к этому NSWindow.
             observers.push(unsafe { center.addObserverForName_object_queue_usingBlock(
@@ -281,7 +295,7 @@ pub fn watch_native_fullscreen(w: &slint::Window, changed: fn(bool)) {
             ) });
         }
     });
-    changed(w.styleMask().contains(NSWindowStyleMask::FullScreen));
+    w.styleMask().contains(NSWindowStyleMask::FullScreen)
 }
 
 pub fn is_maximized(w: &slint::Window) -> bool {
@@ -384,8 +398,25 @@ pub fn autostart_enabled() -> bool {
     autostart_file().is_file()
 }
 
-fn write_autostart(file: &std::path::Path) -> Res<()> {
+fn is_app_bundle(exe: &std::path::Path) -> bool {
+    let Some(bundle) = exe.parent().and_then(|dir| dir.parent()).and_then(|dir| dir.parent()) else {
+        return false;
+    };
+    bundle.extension().is_some_and(|ext| ext == "app")
+        && exe.starts_with(bundle.join("Contents/MacOS"))
+        && !exe.components().any(|component| component.as_os_str() == "target")
+}
+
+fn autostart_exe() -> Res<PathBuf> {
     let exe = std::env::current_exe().map_err(|_| "не найден путь к приложению")?;
+    if is_app_bundle(&exe) {
+        Ok(exe)
+    } else {
+        Err("автозапуск доступен только для установленного .app".into())
+    }
+}
+
+fn write_autostart(file: &std::path::Path, exe: &std::path::Path) -> Res<()> {
     let exe = exe.to_str().ok_or("некорректный путь к приложению")?;
     let exe = exe.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let entry = format!(
@@ -407,9 +438,16 @@ fn write_autostart(file: &std::path::Path) -> Res<()> {
 }
 
 pub fn set_autostart(on: bool) -> bool {
+    let exe = match autostart_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            yamusic_core::config::log(e);
+            return false;
+        }
+    };
     let file = autostart_file();
     if on {
-        write_autostart(&file).map_err(yamusic_core::config::log).is_ok()
+        write_autostart(&file, &exe).map_err(yamusic_core::config::log).is_ok()
     } else {
         match fs::remove_file(file) {
             Ok(()) => true,
@@ -419,8 +457,11 @@ pub fn set_autostart(on: bool) -> bool {
 }
 
 pub fn refresh_autostart() {
-    if autostart_enabled() {
-        set_autostart(true);
+    let file = autostart_file();
+    if file.is_file() {
+        if let Ok(exe) = autostart_exe() {
+            let _ = write_autostart(&file, &exe).map_err(yamusic_core::config::log);
+        }
     }
 }
 

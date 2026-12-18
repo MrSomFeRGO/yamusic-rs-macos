@@ -9,6 +9,8 @@ use std::time::Duration;
 /// Аргумент, с которым новая версия ждёт, пока закроется старая.
 pub const AFTER_UPDATE: &str = "--after-update";
 
+pub const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
+
 #[cfg(target_os = "macos")]
 pub const APP_VERSION: &str = match option_env!("YAMUSIC_MACOS_VERSION") {
     Some(v) => v,
