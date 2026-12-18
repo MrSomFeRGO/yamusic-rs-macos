@@ -17,11 +17,17 @@ jobs:
   macos:
     runs-on: self-hosted
     env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
       # secrets нельзя использовать в if, поэтому вычисляем флаги здесь.
       BUILD_UNIVERSAL: ${{ startsWith(github.ref, 'refs/tags/macos-v') || github.event_name == 'workflow_dispatch' }}
       HAS_SIGN_CERT: ${{ secrets.SIGN_CERT_P12 != '' && secrets.SIGN_IDENTITY != '' }}
     steps:
       - uses: actions/checkout@v7
+
+      # Постоянный target вне рабочего дерева: checkout (clean: true) не стирает
+      # скомпилированные зависимости между запусками на self-hosted раннере.
+      - name: Постоянный кэш Cargo
+        run: echo "CARGO_TARGET_DIR=$HOME/Library/Caches/yamusic-rs-ci-target" >> "$GITHUB_ENV"
 
       - name: Тег совпадает с версией в Cargo.toml
         if: startsWith(github.ref, 'refs/tags/macos-v')
@@ -36,6 +42,7 @@ jobs:
             echo "::error::Тег $GITHUB_REF_NAME, а в Cargo.toml версия $v"
             exit 1
           fi
+          ./tools/changelog.sh "$version-$rev" >/dev/null
           printf 'MACOS_REV=%s\nYAMUSIC_MACOS_VERSION=%s-%s\n' "$rev" "$version" "$rev" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
@@ -114,6 +121,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
       # Обязательно: артефакт загружен с archive: false, но это ZIP — без
       # skip-decompress download-artifact распакует его в папку .app и сломает релиз.
       - uses: actions/download-artifact@v8
@@ -123,11 +132,14 @@ jobs:
           skip-decompress: true
 
       - name: Заметки релиза
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
-          cat > macos.md <<'EOF'
+          version="${GITHUB_REF_NAME#macos-v}"
+          {
+            printf '%s\n' '<!-- yamusic:changelog:start -->'
+            ./tools/changelog.sh "$version"
+            printf '%s\n\n' '<!-- yamusic:changelog:end -->'
+          } > release.md
+          cat >> release.md <<'EOF'
           ## macOS
 
           Требуется macOS 12+ на Apple Silicon или Intel. Для установки скачайте
@@ -137,14 +149,6 @@ jobs:
           раз снимите карантин командой
           `xattr -cr "/Applications/Яндекс Музыка RS.app"`.
           EOF
-          prev=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
-          if [ -n "$prev" ]; then
-            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" \
-              -f previous_tag_name="$prev" --jq .body > notes.md
-          else
-            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > notes.md
-          fi
-          cat macos.md notes.md > release.md
 
       - name: Проверка файлов релиза
         run: |

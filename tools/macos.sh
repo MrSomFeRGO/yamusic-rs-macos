@@ -53,6 +53,7 @@ fi
 BUILD_VERSION="$((X * 100 + Y)).${Z}.${REV}"
 export YAMUSIC_MACOS_VERSION="${VERSION}-${REV}"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 OUT=target/macos
 APP="$OUT/Яндекс Музыка RS.app"
 mkdir -p "$OUT"
@@ -63,8 +64,8 @@ if [ "$UNIVERSAL" = 1 ]; then
     cargo build --profile "$PROFILE" --target aarch64-apple-darwin
     cargo build --profile "$PROFILE" --target x86_64-apple-darwin
   fi
-  ARM="target/aarch64-apple-darwin/$PROFILE/yamusic-rs"
-  X86="target/x86_64-apple-darwin/$PROFILE/yamusic-rs"
+  ARM="$TARGET_DIR/aarch64-apple-darwin/$PROFILE/yamusic-rs"
+  X86="$TARGET_DIR/x86_64-apple-darwin/$PROFILE/yamusic-rs"
   for bin in "$ARM" "$X86"; do
     [ -x "$bin" ] || { echo "Нет $bin: уберите --no-build" >&2; exit 1; }
   done
@@ -75,7 +76,7 @@ else
   if [ "$BUILD" = 1 ]; then
     cargo build --profile "$PROFILE"
   fi
-  BIN="target/$PROFILE/yamusic-rs"
+  BIN="$TARGET_DIR/$PROFILE/yamusic-rs"
   [ -x "$BIN" ] || { echo "Нет $BIN: запустите с --build или --fast без --no-build" >&2; exit 1; }
 fi
 
