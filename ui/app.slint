@@ -647,13 +647,14 @@ export component AppWindow inherits Window {
     if App.update-version != "" && !(App.changelog-open && App.changelog-show-update): Rectangle {
         property <float> k: App.motion ? 0 : 1;
         property <length> mid-width: App.update-busy ? busy-box.width : changes.width;
-        property <length> mid-x: update-btn.x - self.mid-width - Theme.spacer-size-m;
+        property <length> right-pad: App.update-busy ? Theme.spacer-size-l : (Theme.spacer-size-m + update-btn.width + Theme.spacer-size-xxs);
+        property <length> mid-x: self.width - self.right-pad - self.mid-width;
         init => { k = 1; }
         animate k { duration: App.motion ? 250ms : 0ms; easing: ease-out; }
         opacity: k;
         x: (parent.width - self.width) / 2;
         y: Theme.spacer-size-m - (1 - k) * 16px;
-        width: min(parent.width * 0.9, update-text.preferred-width + Theme.spacer-size-l + Theme.spacer-size-m + self.mid-width + Theme.spacer-size-m + update-btn.width + Theme.spacer-size-xxs);
+        width: min(parent.width * 0.9, update-text.preferred-width + Theme.spacer-size-l + Theme.spacer-size-m + self.mid-width + self.right-pad);
         height: update-btn.height + 2 * Theme.spacer-size-xxs;
         border-radius: App.classic ? 0px : Theme.radius-size-l;
         background: App.classic ? Classic.popup-bg : Theme.background-color-primary-enabled-popover;
@@ -709,7 +710,10 @@ export component AppWindow inherits Window {
                 UpdateProgressBar { height: 4px; }
             }
         }
-        update-btn := UpdateButton { x: parent.width - self.width - Theme.spacer-size-xxs; }
+        update-btn := UpdateButton {
+            visible: !App.update-busy;
+            x: parent.width - self.width - Theme.spacer-size-xxs;
+        }
     }
 
     if App.changelog-open: Rectangle {
