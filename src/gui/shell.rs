@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use slint::{ComponentHandle, Image, Timer, TimerMode};
+use slint::{ComponentHandle, Image, Timer, TimerMode, VecModel};
 use slint::winit_030::{winit, WinitWindowAccessor};
 use yamusic_core::config::log;
 use yamusic_core::player::{Cmd, Player};
@@ -16,7 +16,7 @@ use crate::platform;
 use crate::platform::sys;
 use crate::sprites::Sprite;
 
-use super::{keys, wheel, with_ctx, App, AppWindow, CTX, Icons};
+use super::{keys, wheel, with_ctx, App, AppWindow, ChangelogRow, CTX, Icons};
 #[cfg(windows)]
 use super::modals::SUPPORT_CHAT;
 #[cfg(any(windows, target_os = "macos"))]
@@ -211,7 +211,12 @@ fn save_places(ui: &AppWindow, places: &Places) {
     if !sys::created(w) || w.is_minimized() {
         return;
     }
-    let mini = ui.global::<App>().get_mini();
+    let app = ui.global::<App>();
+    #[cfg(target_os = "macos")]
+    if app.get_native_fullscreen() {
+        return;
+    }
+    let mini = app.get_mini();
     if mini {
         places.mini.set(window_pos(w).or(places.mini.get()));
         if ui.global::<App>().get_classic() {
@@ -307,9 +312,18 @@ fn finish_reveal(weak: slint::Weak<AppWindow>, first: bool, tries: u32) {
         sys::prepare(ui.window());
         sync_decorations(&ui);
         #[cfg(target_os = "macos")]
-        sys::watch_native_fullscreen(ui.window(), |fullscreen| {
-            with_ctx(|c| c.ui().global::<App>().set_native_fullscreen(fullscreen));
-        });
+        {
+            let fullscreen = sys::watch_native_fullscreen(ui.window(), |fullscreen| {
+                with_ctx(|c| {
+                    let ui = c.ui();
+                    if fullscreen {
+                        save_places(&ui, &c.places);
+                    }
+                    ui.global::<App>().set_native_fullscreen(fullscreen);
+                });
+            });
+            ui.global::<App>().set_native_fullscreen(fullscreen);
+        }
         keep_on_screen(ui.window());
     }
     sys::raise(ui.window());
@@ -383,10 +397,20 @@ fn check_updates(weak: &slint::Weak<AppWindow>) {
     }
     let _ = weak.upgrade_in_event_loop(move |ui| {
         let app = ui.global::<App>();
+        if app.get_update_busy() {
+            return;
+        }
         let time = chrono::Local::now().format("%H:%M");
         app.set_update_failed(res.is_err());
+        if res.is_err() || matches!(&res, Ok(Some(_))) {
+            app.set_update_progress(-1.0);
+            app.set_update_detail("".into());
+        }
         let status = match res {
             Ok(Some(r)) => {
+                if app.get_changelog_show_update() && app.get_update_version() != r.version.as_str() {
+                    app.invoke_close_changelog();
+                }
                 app.set_update_can_install(cfg!(any(windows, target_os = "macos")) && r.exe.is_some());
                 app.set_update_version(r.version.clone().into());
                 let status = format!("Проверено в {time}: доступна версия {}", r.version);
@@ -405,7 +429,7 @@ fn check_updates(weak: &slint::Weak<AppWindow>) {
 /// выключена. У оригинала пункт трея (`desktop.check-for-updates`) так же зовёт `updater.check()`.
 pub(super) fn check_updates_now(ui: &AppWindow) {
     static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::Relaxed) {
+    if ui.global::<App>().get_update_busy() || BUSY.swap(true, Ordering::Relaxed) {
         return;
     }
     ui.global::<App>().set_update_status("Проверяем…".into());
@@ -413,6 +437,68 @@ pub(super) fn check_updates_now(ui: &AppWindow) {
     std::thread::spawn(move || {
         check_updates(&weak);
         BUSY.store(false, Ordering::Relaxed);
+    });
+}
+
+fn changelog_rows(app: &App, text: &str) -> Vec<ChangelogRow> {
+    let current = app.get_version();
+    let mut rows = Vec::new();
+    for release in yamusic_core::changelog::parse(text) {
+        if !release.groups.iter().any(|group| !group.items.is_empty()) {
+            continue;
+        }
+        rows.push(ChangelogRow {
+            kind: 0,
+            current: current == release.version.as_str(),
+            text: release.version.into(),
+            meta: release.date.into(),
+        });
+        for group in release.groups.into_iter().filter(|group| !group.items.is_empty()) {
+            rows.push(ChangelogRow { kind: 1, text: group.title.into(), ..Default::default() });
+            rows.extend(group.items.into_iter().map(|text| ChangelogRow {
+                kind: 2, text: text.into(), ..Default::default()
+            }));
+        }
+    }
+    rows
+}
+
+pub(super) fn bind_changelog(ui: &AppWindow) {
+    let app = ui.global::<App>();
+    let weak = ui.as_weak();
+    app.on_open_changelog_history(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        app.set_changelog_rows(Rc::new(VecModel::from(changelog_rows(&app, crate::platform::update::CHANGELOG))).into());
+        app.set_changelog_show_update(false);
+        app.set_changelog_open(true);
+    });
+    let weak = ui.as_weak();
+    app.on_open_update_changelog(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(r) = UPDATE.with(|u| u.borrow().clone()) else { return };
+        let app = ui.global::<App>();
+        let rows = changelog_rows(&app, &r.notes);
+        if rows.is_empty() {
+            app.invoke_update_changes();
+            return;
+        }
+        app.set_changelog_rows(Rc::new(VecModel::from(rows)).into());
+        app.set_changelog_show_update(true);
+        app.set_changelog_open(true);
+    });
+    let weak = ui.as_weak();
+    app.on_close_changelog(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let app = ui.global::<App>();
+        app.set_changelog_open(false);
+        app.set_changelog_show_update(false);
+        app.set_changelog_rows(Default::default());
+    });
+    ui.global::<App>().on_update_changes(|| {
+        if let Some(r) = UPDATE.with(|u| u.borrow().clone()) {
+            sys::open_url(&yamusic_core::update::changes_url(crate::platform::update::APP, &r.version));
+        }
     });
 }
 
@@ -429,11 +515,6 @@ pub(super) fn start_updates(ui: &AppWindow) {
             check_updates(&weak);
             // После отказа по лимиту запросов — когда разрешит GitHub, а не через полчаса.
             std::thread::sleep(yamusic_core::update::next_check());
-        }
-    });
-    ui.global::<App>().on_update_changes(|| {
-        if let Some(r) = UPDATE.with(|u| u.borrow().clone()) {
-            sys::open_url(&yamusic_core::update::changes_url(crate::platform::update::APP, &r.version));
         }
     });
     let weak = ui.as_weak();
@@ -455,6 +536,8 @@ pub(super) fn start_updates(ui: &AppWindow) {
             return;
         }
         app.set_update_busy(true);
+        app.set_update_detail("Загрузка обновления…".into());
+        app.set_update_status(app.get_update_detail());
         #[cfg(target_os = "macos")]
         let weak = weak.clone();
         std::thread::spawn(move || {
@@ -465,11 +548,15 @@ pub(super) fn start_updates(ui: &AppWindow) {
             let res = {
                 let mut previous = None;
                 install(&r, |downloaded, total| {
-                    let percent = downloaded.saturating_mul(100).checked_div(total).unwrap_or(0);
+                    let percent = (u128::from(downloaded) * 100).checked_div(u128::from(total));
                     if previous != Some(percent) {
                         previous = Some(percent);
+                        let (progress, detail) = yamusic_core::update::format_progress(downloaded, total);
                         let _ = weak.upgrade_in_event_loop(move |ui| {
-                            ui.global::<App>().set_update_status(format!("Загрузка обновления: {percent}%").into());
+                            let app = ui.global::<App>();
+                            app.set_update_progress(progress);
+                            app.set_update_detail(detail.clone().into());
+                            app.set_update_status(detail.into());
                         });
                     }
                 })
@@ -482,9 +569,11 @@ pub(super) fn start_updates(ui: &AppWindow) {
                     with_ctx(|c| {
                         let ui = c.ui();
                         let app = ui.global::<App>();
+                        app.set_changelog_open(false);
                         app.set_update_busy(false);
+                        app.set_update_progress(-1.0);
+                        app.set_update_detail("".into());
                         let message = format!("Не удалось обновить: {e}");
-                        #[cfg(target_os = "macos")]
                         app.set_update_status(message.clone().into());
                         c.toast(message);
                     });
@@ -791,6 +880,10 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
         use winit::dpi::LogicalSize;
         let Some(ui) = weak.upgrade() else { return };
         let app = ui.global::<App>();
+        #[cfg(target_os = "macos")]
+        if app.get_native_fullscreen() {
+            return;
+        }
         let w = ui.window();
         if !app.get_mini() {
             let was_max = window_maximized(w);
@@ -1103,11 +1196,16 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
         Timer::single_shot(Duration::ZERO, move || {
             if let Some(ui) = weak.upgrade() {
                 apply_ui_scale(&ui);
+                let app = ui.global::<App>();
+                #[cfg(target_os = "macos")]
+                if app.get_native_fullscreen() {
+                    return;
+                }
                 let w = ui.window();
                 // Snap и восстановление через Win32 обходят состояние кнопки в Slint.
                 #[cfg(windows)]
-                ui.global::<App>().set_maximized(sys::is_maximized(w));
-                if !ui.global::<App>().get_mini() && !window_maximized(w) && !w.is_minimized() {
+                app.set_maximized(sys::is_maximized(w));
+                if !app.get_mini() && !window_maximized(w) && !w.is_minimized() {
                     pl.restored.set(Some(w.size()));
                 }
             }

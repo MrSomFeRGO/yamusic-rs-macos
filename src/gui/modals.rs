@@ -375,6 +375,9 @@ impl Ctx {
                 if !on {
                     app.set_update_version(SharedString::new());
                     clear_update();
+                    if app.get_changelog_show_update() {
+                        app.invoke_close_changelog();
+                    }
                 }
                 let mut st = self.st.borrow_mut();
                 st.cfg.check_updates = on;

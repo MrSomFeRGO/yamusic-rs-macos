@@ -43,6 +43,13 @@ export struct DiskRow {
     text: string,
 }
 
+export struct ChangelogRow {
+    kind: int, // 0 версия, 1 группа, 2 пункт
+    text: string,
+    meta: string,
+    current: bool,
+}
+
 // Строка сведений на вкладке «О подкасте» / «О книге»: подпись и значения; значение с id —
 // ссылка на страницу лейбла.
 export struct AboutLine {

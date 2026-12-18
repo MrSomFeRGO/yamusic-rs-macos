@@ -366,7 +366,8 @@ export component ClassicSettings inherits Rectangle {
             Heading { text: T.t("О программе"); }
             Rectangle { height: 16px; }
             Rectangle {
-                height: 220px;
+                height: 264px;
+                LinkText { x: 0px; y: 220px; width: 372px; text: T.t("История изменений"); clicked => { App.open-changelog-history(); } }
                 LinkText { x: 0px; y: 0px; width: 372px; text: T.t("Проверить обновления"); clicked => { App.setting("update-check"); } }
                 LinkText { x: 372px; y: 0px; width: 372px; text: T.t("Написать разработчикам"); clicked => { App.open-url(App.repository + "/issues"); } }
                 LinkText { x: 0px; y: 44px; width: 372px; text: T.t("Исходный код"); clicked => { App.open-url(App.repository); } }

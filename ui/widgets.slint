@@ -437,6 +437,42 @@ export component PillButton inherits Rectangle {
     }
 }
 
+export component UpdateProgressBar inherits Rectangle {
+    height: 4px;
+    border-radius: App.classic ? 0px : self.height / 2;
+    background: App.classic ? Classic.separator : Theme.slider-color-primary-progress;
+    Rectangle {
+        x: 0;
+        height: parent.height;
+        width: parent.width * clamp(App.update-progress, 0, 1);
+        border-radius: parent.border-radius;
+        background: App.classic ? Classic.accent : Theme.controls-color-primary-default-enabled;
+    }
+}
+
+export component UpdateButton inherits Rectangle {
+    width: max(126px, label.preferred-width + 2 * Theme.spacer-size-l);
+    height: 32px;
+    border-radius: App.classic ? 0px : self.height / 2;
+    background: App.classic ? (ta.has-hover ? Classic.popup-hover : Classic.rail)
+        : ta.pressed ? Theme.controls-color-secondary-default-pressed
+        : ta.has-hover ? Theme.controls-color-secondary-default-hovered
+        : Theme.controls-color-secondary-default-enabled;
+    opacity: App.update-busy ? 0.6 : 1;
+    label := Text {
+        text: App.update-action-label;
+        color: App.classic ? Classic.fg : Theme.controls-color-secondary-on-default-enabled;
+        font-family: App.classic ? Classic.font : "YS Text";
+        font-size: App.classic ? 14px : Theme.font-size-label-m;
+        font-weight: App.classic ? 400 : 500;
+    }
+    ta := TouchArea {
+        enabled: !App.update-busy;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { App.update-install(); }
+    }
+}
+
 export component Shimmer inherits Rectangle {
     background: Theme.background-color-primary-enabled-shimmer;
 }

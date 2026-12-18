@@ -514,6 +514,8 @@ impl Ctx {
             app.set_account_open(false);
         } else if app.get_shortcuts_open() {
             app.set_shortcuts_open(false);
+        } else if app.get_changelog_open() {
+            app.invoke_close_changelog();
         } else if app.get_about_open() {
             app.set_about_open(false);
         } else if app.get_overview_open() {

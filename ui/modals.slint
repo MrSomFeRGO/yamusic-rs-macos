@@ -2,7 +2,8 @@
 
 import { Theme } from "theme.slint";
 import { App, T } from "state.slint";
-import { Icons, Icon, Pic, PillButton, Label } from "widgets.slint";
+import { Icons, Icon, Pic, PillButton, Label, ScrollBar, UpdateProgressBar, UpdateButton } from "widgets.slint";
+import { Classic } from "classic_state.slint";
 
 // Клавиша: `ShortcutsModal_button` — рамка 1 px, скругление xs, не уже 32 px. Нажатие ждёт
 // новую клавишу для этой ячейки.
@@ -204,6 +205,8 @@ export component OverviewModal inherits Rectangle {
 component AboutLink inherits Rectangle {
     in property <string> text;
     in property <string> url;
+    callback clicked();
+    clicked => { App.open-url(root.url); }
     height: Theme.font-line-height-label-l;
     label := Label {
         x: 0;
@@ -216,7 +219,7 @@ component AboutLink inherits Rectangle {
         color: ta.has-hover ? Theme.controls-color-primary-text-hovered : Theme.controls-color-primary-text-enabled-variant;
         ta := TouchArea {
             mouse-cursor: MouseCursor.pointer;
-            clicked => { App.open-url(root.url); }
+            clicked => { root.clicked(); }
         }
     }
 }
@@ -286,6 +289,7 @@ export component AboutModal inherits Rectangle {
                 AboutLink { text: T.t("Правила рекомендаций (РФ)"); url: "https://music.yandex.ru/legal/recommendations/ru/#music"; }
                 AboutLink { text: T.t("Справка"); url: "https://yandex.ru/support/music/index.html?lang=" + T.lang; }
                 AboutLink { text: T.t("Исходный код"); url: App.repository; }
+                AboutLink { text: T.t("История изменений"); clicked => { App.open-changelog-history(); } }
             }
             Rectangle {
                 height: note.preferred-height + 2 * Theme.spacer-size-l;
@@ -318,6 +322,124 @@ export component AboutModal inherits Rectangle {
                     color: Theme.controls-color-primary-text-enabled;
                 }
             }
+        }
+    }
+}
+
+component ChangelogText inherits Text {
+    font-family: App.classic ? Classic.font : "YS Text";
+    font-size: 14px;
+    color: App.classic ? Classic.fg : Theme.controls-color-primary-text-enabled-variant;
+}
+
+export component ChangelogModal inherits Rectangle {
+    in property <length> limit;
+    property <brush> muted: App.classic ? Classic.sub : Theme.controls-color-primary-text-enabled;
+    property <brush> line: App.classic ? Classic.separator : Theme.outline-color-primary-disabled;
+    property <length> footer-height: App.changelog-show-update ? (App.update-busy ? 104px : 56px) : 0px;
+    width: 440px;
+    height: min(560px, root.limit, 72px + rows.preferred-height + footer-height);
+    border-radius: App.classic ? 0px : 16px;
+    background: App.classic ? Classic.popup-bg : Theme.background-color-primary-enabled-popover;
+    border-width: 1px;
+    border-color: App.classic ? Classic.popup-border : line;
+    drop-shadow-blur: 20px;
+    drop-shadow-color: #0000003d;
+    clip: true;
+    TouchArea { }
+
+    ChangelogText {
+        x: 24px;
+        y: 16px;
+        height: 32px;
+        text: App.changelog-show-update ? T.t("Что нового") : T.t("История изменений");
+        font-size: 22px;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        x: parent.width - 56px;
+        y: 16px;
+        width: 32px;
+        height: 32px;
+        border-radius: App.classic ? 0px : 16px;
+        background: close.has-hover ? (App.classic ? Classic.popup-hover : Theme.controls-color-secondary-default-hovered) : transparent;
+        ChangelogText { text: "×"; font-size: 24px; horizontal-alignment: center; vertical-alignment: center; }
+        close := TouchArea {
+            accessible-role: button;
+            accessible-label: T.t("Закрыть");
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { App.close-changelog(); }
+        }
+    }
+
+    body := Flickable {
+        y: 60px;
+        height: parent.height - self.y - footer-height - 12px;
+        content-height: rows.preferred-height;
+        rows := VerticalLayout {
+            width: parent.width;
+            padding-left: 24px;
+            padding-right: 28px;
+            padding-bottom: 4px;
+            spacing: 8px;
+            for row[i] in App.changelog-rows: VerticalLayout {
+                if row.kind == 0: VerticalLayout {
+                    padding-top: i == 0 ? 0px : 12px;
+                    spacing: 8px;
+                    if i > 0: Rectangle { height: 1px; background: line; }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 10px;
+                        ChangelogText { text: row.text; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                        ChangelogText { text: row.meta; color: muted; font-size: 13px; vertical-alignment: center; }
+                        if row.current: Rectangle {
+                            width: current.preferred-width + 14px;
+                            height: 22px;
+                            border-radius: App.classic ? 0px : 11px;
+                            background: App.classic ? Classic.rail : Theme.controls-color-secondary-default-enabled;
+                            current := ChangelogText { text: T.t("Текущая"); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                    }
+                }
+                if row.kind == 1: ChangelogText { text: row.text; font-weight: 700; }
+                if row.kind == 2: HorizontalLayout {
+                    spacing: 8px;
+                    ChangelogText { width: 6px; text: "•"; color: muted; vertical-alignment: top; }
+                    ChangelogText { text: row.text; wrap: word-wrap; horizontal-stretch: 1; }
+                }
+            }
+        }
+    }
+    ScrollBar {
+        y: body.y;
+        height: body.height;
+        content-y <=> body.content-y;
+        content-height: body.content-height;
+        remember: false;
+    }
+
+    if App.changelog-show-update: Rectangle {
+        y: parent.height - footer-height;
+        height: footer-height;
+        Rectangle { y: 0; height: 1px; background: line; }
+        if App.update-busy: ChangelogText { x: 24px; y: 10px; text: App.update-detail; color: muted; }
+        if App.update-busy: UpdateProgressBar { x: 24px; y: 34px; width: parent.width - 48px; height: 4px; }
+        github := ChangelogText {
+            x: 24px;
+            y: App.update-busy ? 50px : 12px;
+            height: 32px;
+            text: T.t("Открыть на GitHub");
+            color: github-ta.has-hover ? (App.classic ? Classic.fg : Theme.controls-color-primary-text-hovered) : muted;
+            vertical-alignment: center;
+            github-ta := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { App.update-changes(); }
+            }
+        }
+        if App.update-busy || (App.update-can-install && !App.update-notify-only): UpdateButton {
+            x: parent.width - self.width - 24px;
+            y: github.y;
         }
     }
 }

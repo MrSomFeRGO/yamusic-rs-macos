@@ -1,7 +1,7 @@
 // Общее состояние интерфейса (глобал App) и переводы (T).
 // Rust пишет сюда данные и подписывается на колбэки.
 
-import { Page, PlaylistCardAction, PlaylistCardState, ShortcutItem, TrackItem, DiskRow, AboutLine, PinItem, CardItem, ChartRow, HistRow, HistTab, LTab, LBlock, LyricLine, MenuEntry, WaveSettingGroup, WheelEntry, TopArtistItem, InfoLine, VibeRoomItem, PickItem, RadioItem, RadioGroup } from "models.slint";
+import { Page, PlaylistCardAction, PlaylistCardState, ShortcutItem, TrackItem, DiskRow, AboutLine, ChangelogRow, PinItem, CardItem, ChartRow, HistRow, HistTab, LTab, LBlock, LyricLine, MenuEntry, WaveSettingGroup, WheelEntry, TopArtistItem, InfoLine, VibeRoomItem, PickItem, RadioItem, RadioGroup } from "models.slint";
 
 // Перевод: русская строка → строка выбранного языка (словари оригинала, см. src/i18n.rs).
 // Чтение `lang` внутри t() привязывает текст к языку: при смене он пересчитывается.
@@ -35,7 +35,7 @@ export global App {
     // Значок на месте обложки (тосты повтора и перемешивания); приглушён, когда режим выключен.
     in property <image> toast-icon;
     in property <bool> toast-icon-unset;
-    // Новая версия на GitHub (src/update.rs): пусто — обновлений нет.
+    // Новая версия на GitHub: пусто — обновлений нет.
     in property <string> update-version;
     // Установщик скачивается.
     in property <bool> update-busy;
@@ -43,8 +43,18 @@ export global App {
     in property <bool> update-can-install;
     in property <bool> update-notify-only;
     callback update-install();
-    // «Что изменилось»: сравнение запущенной и новой версии на GitHub.
+    // Страница нового релиза на GitHub.
     callback update-changes();
+    in property <float> update-progress: -1;
+    in property <string> update-detail: "";
+    out property <string> update-action-label: update-busy ? (update-progress >= 1 ? T.t("Установка…") : T.t("Загрузка…"))
+        : update-can-install && !update-notify-only ? T.t("Обновить") : T.t("Открыть страницу релизов");
+    in property <bool> changelog-open;
+    in property <bool> changelog-show-update;
+    in property <[ChangelogRow]> changelog-rows;
+    callback open-changelog-history();
+    callback open-update-changelog();
+    callback close-changelog();
     // «Проверять обновления» в настройках.
     in property <bool> check-updates: true;
     // Итог последней проверки обновлений для настроек: пусто — ещё не проверяли.

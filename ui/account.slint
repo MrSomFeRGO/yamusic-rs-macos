@@ -666,6 +666,10 @@ export component SettingsPage inherits Rectangle {
                 desc: App.app-name + " · " + T.t("Версия ") + App.version;
                 clicked => { App.about-open = true; }
             }
+            SettingItem {
+                title: T.t("История изменений");
+                clicked => { App.open-changelog-history(); }
+            }
         }
     }
     ScrollBar {

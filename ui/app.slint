@@ -1,7 +1,7 @@
 // Главное окно: своя рамка, навбар, страницы, нижний плеер и всплывающие слои поверх.
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, IconButton, CircleButton, PillButton, Cover, Shimmer, Fade, TipLayer, Label } from "widgets.slint";
+import { Icons, Icon, IconButton, CircleButton, PillButton, Cover, Shimmer, Fade, TipLayer, Label, UpdateProgressBar, UpdateButton } from "widgets.slint";
 import { Navbar } from "navbar.slint";
 import { PlayerBar, MiniPlayer } from "playerbar.slint";
 import { ListPage } from "list.slint";
@@ -14,11 +14,11 @@ import { GridPage } from "grid.slint";
 import { AccountMenu, SettingsPage, LoginScreen } from "account.slint";
 import { FullscreenPlayer } from "fullscreen.slint";
 import { TrackMenu, SoundSettings } from "popups.slint";
-import { ShortcutsModal, OverviewModal, AboutModal, VibeInviteModal } from "modals.slint";
+import { ShortcutsModal, OverviewModal, AboutModal, ChangelogModal, VibeInviteModal } from "modals.slint";
 import { TrackAboutModal } from "track_about.slint";
 import { TrackCard } from "track_card.slint";
 import { T, App, Dialogs } from "state.slint";
-import { Page, PickItem, TrackItem, PinItem, CardItem, TopArtistItem, WheelEntry, ChartRow, LyricLine, MenuEntry, InfoLine, PlaylistCardAction, PlaylistCardState } from "models.slint";
+import { Page, PickItem, TrackItem, PinItem, CardItem, TopArtistItem, WheelEntry, ChartRow, LyricLine, MenuEntry, ChangelogRow, InfoLine, PlaylistCardAction, PlaylistCardState } from "models.slint";
 import { LandingPage, ChartPage } from "landing.slint";
 import { HistoryPage } from "history.slint";
 import { Classic, ClassicComboPopup } from "classic_base.slint";
@@ -32,7 +32,7 @@ import { ClassicRadio, ClassicTune } from "classic_radio.slint";
 import { ClassicHome } from "classic_home.slint";
 import { ClassicArtist, ClassicSearch, ClassicItems, ClassicChart, ClassicGrid, ClassicQueue } from "classic_pages.slint";
 
-export { Theme, Icons, App, Classic, Dialogs, T, Page, PickItem, TrackItem, PinItem, CardItem, TopArtistItem, WheelEntry, ChartRow, LyricLine, MenuEntry, InfoLine, PlaylistCardAction, PlaylistCardState }
+export { Theme, Icons, App, Classic, Dialogs, T, Page, PickItem, TrackItem, PinItem, CardItem, TopArtistItem, WheelEntry, ChartRow, LyricLine, MenuEntry, ChangelogRow, InfoLine, PlaylistCardAction, PlaylistCardState }
 
 component CaptionButton inherits Rectangle {
     in property <int> kind; // 0 свернуть, 1 развернуть, 2 закрыть, 3 мини-плеер
@@ -644,14 +644,16 @@ export component AppWindow inherits Window {
 
     // «Доступна версия …» — как NotificationUpdate оригинала: та же плашка уведомления,
     // справа кнопка «Обновить». Висит, пока не обновятся.
-    if App.update-version != "": Rectangle {
+    if App.update-version != "" && !(App.changelog-open && App.changelog-show-update): Rectangle {
         property <float> k: App.motion ? 0 : 1;
+        property <length> mid-width: App.update-busy ? busy-box.width : changes.width;
+        property <length> mid-x: update-btn.x - self.mid-width - Theme.spacer-size-m;
         init => { k = 1; }
         animate k { duration: App.motion ? 250ms : 0ms; easing: ease-out; }
         opacity: k;
         x: (parent.width - self.width) / 2;
         y: Theme.spacer-size-m - (1 - k) * 16px;
-        width: min(parent.width * 0.9, update-text.preferred-width + Theme.spacer-size-l + Theme.spacer-size-m + changes.width + Theme.spacer-size-m + update-btn.width + Theme.spacer-size-xxs);
+        width: min(parent.width * 0.9, update-text.preferred-width + Theme.spacer-size-l + Theme.spacer-size-m + self.mid-width + Theme.spacer-size-m + update-btn.width + Theme.spacer-size-xxs);
         height: update-btn.height + 2 * Theme.spacer-size-xxs;
         border-radius: App.classic ? 0px : Theme.radius-size-l;
         background: App.classic ? Classic.popup-bg : Theme.background-color-primary-enabled-popover;
@@ -662,52 +664,61 @@ export component AppWindow inherits Window {
         drop-shadow-color: #0000003d;
         update-text := Label {
             x: Theme.spacer-size-l;
-            width: changes.x - self.x - Theme.spacer-size-m;
+            width: parent.mid-x - self.x - Theme.spacer-size-m;
             text: T.t("Доступна версия ") + App.update-version;
             overflow: elide;
             vertical-alignment: center;
-            color: Theme.controls-color-primary-text-enabled-variant;
+            color: App.classic ? Classic.fg : Theme.controls-color-primary-text-enabled-variant;
             font-family: App.classic ? Classic.font : "YS Text";
             font-size: App.classic ? 14px : Theme.font-size-label-m;
             font-weight: App.classic ? 400 : 500;
         }
-        // Ссылка на список изменений, чтобы перед обновлением было видно, что поменялось в коде.
-        changes := Label {
-            x: update-btn.x - self.width - Theme.spacer-size-m;
-            text: T.t("Что изменилось");
+        changes := Text {
+            visible: !App.update-busy;
+            x: parent.mid-x;
+            text: T.t("Что нового");
             vertical-alignment: center;
-            color: changes-ta.has-hover ? Theme.controls-color-primary-text-enabled-variant : Theme.controls-color-primary-text-enabled;
+            color: App.classic ? (changes-ta.has-hover ? Classic.fg : Classic.sub)
+                : changes-ta.has-hover ? Theme.controls-color-primary-text-enabled-variant : Theme.controls-color-primary-text-enabled;
             font-family: App.classic ? Classic.font : "YS Text";
             font-size: App.classic ? 14px : Theme.font-size-label-m;
             font-weight: App.classic ? 400 : 500;
             changes-ta := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
-                clicked => { App.update-changes(); }
-            }
-        }
-        update-btn := Rectangle {
-            x: parent.width - self.width - Theme.spacer-size-xxs;
-            width: max(126px, update-label.preferred-width + 2 * Theme.spacer-size-l);
-            height: 32px;
-            border-radius: App.classic ? 0px : self.height / 2;
-            background: update-ta.pressed ? Theme.controls-color-secondary-default-pressed
-                : update-ta.has-hover ? Theme.controls-color-secondary-default-hovered
-                : Theme.controls-color-secondary-default-enabled;
-            opacity: App.update-busy ? 0.6 : 1;
-            update-label := Label {
-                text: App.update-busy ? T.t("Загрузка…") : App.update-can-install && !App.update-notify-only
-                    ? T.t("Обновить") : T.t("Открыть страницу релизов");
-                color: Theme.controls-color-secondary-on-default-enabled;
-                font-family: App.classic ? Classic.font : "YS Text";
-                font-size: App.classic ? 14px : Theme.font-size-label-m;
-                font-weight: App.classic ? 400 : 500;
-            }
-            update-ta := TouchArea {
                 enabled: !App.update-busy;
-                mouse-cursor: MouseCursor.pointer;
-                clicked => { App.update-install(); }
+                clicked => { App.open-update-changelog(); }
             }
         }
+        busy-box := Rectangle {
+            visible: App.update-busy;
+            x: parent.mid-x;
+            width: max(148px, busy-detail.preferred-width);
+            height: parent.height;
+            VerticalLayout {
+                spacing: 4px;
+                alignment: center;
+                min-width: 148px;
+                busy-detail := Text {
+                    text: App.update-detail;
+                    vertical-alignment: center;
+                    color: App.classic ? Classic.sub : Theme.controls-color-primary-text-enabled;
+                    font-family: App.classic ? Classic.font : "YS Text";
+                    font-size: App.classic ? 14px : Theme.font-size-label-m;
+                    font-weight: App.classic ? 400 : 500;
+                }
+                UpdateProgressBar { height: 4px; }
+            }
+        }
+        update-btn := UpdateButton { x: parent.width - self.width - Theme.spacer-size-xxs; }
+    }
+
+    if App.changelog-open: Rectangle {
+        background: Theme.background-color-primary-enabled-overlay;
+        TouchArea {
+            clicked => { App.close-changelog(); }
+            scroll-event(e) => { accept }
+        }
+        ChangelogModal { limit: parent.height - 40px; }
     }
 
     // Пояснение к «!»: над значком, как всплывающая подсказка оригинала.

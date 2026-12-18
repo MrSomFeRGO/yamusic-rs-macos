@@ -269,6 +269,7 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
     fullscreen::bind(&app);
     menus::bind(&app);
     modals::bind(&app);
+    shell::bind_changelog(&ui);
     pages::bind(&app);
     playlist_cards::register(&app);
     classic::register(&app);
