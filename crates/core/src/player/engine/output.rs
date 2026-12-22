@@ -267,4 +267,15 @@ impl Engine {
         self.loaded = false;
         self.held_pos = None;
     }
+
+    /// Закрыть звуковую карту. Пока поток cpal жив, колбэк пишет нули: на чистом ALSA
+    /// устройство занято монопольно, в PipeWire граф остаётся на частоте этого выхода.
+    /// Позицию играющего трека запоминаем, чтобы продолжение открыло карту заново.
+    pub(super) fn release_output(&mut self) {
+        if self.loaded && self.audio.is_some() {
+            self.held_pos = Some(self.pos());
+        }
+        self.audio = None;
+        self.fading = None;
+    }
 }

@@ -101,24 +101,29 @@ impl Engine {
 
     pub(super) fn play_loaded(&mut self, (buf, src, format): Audio) {
         let Some(t) = self.q.current.clone() else { return };
-        if !self.ensure_audio() {
-            self.error("Не найдено аудиоустройство");
-            self.sh().loading = false;
-            return;
-        }
-        let fade_in = std::mem::take(&mut self.fade_in);
-        let src = self.source(src, fade_in);
         let paused = self.paused;
-        if let Some(sink) = self.track_sink() {
-            sink.append(src);
-            if !paused {
-                sink.play();
+        if !paused || self.audio.is_some() {
+            if !self.ensure_audio() {
+                self.error("Не найдено аудиоустройство");
+                self.sh().loading = false;
+                return;
             }
+            let fade_in = std::mem::take(&mut self.fade_in);
+            let src = self.source(src, fade_in);
+            if let Some(sink) = self.track_sink() {
+                sink.append(src);
+                if !paused {
+                    sink.play();
+                }
+            }
+            self.held_pos = None;
+        } else {
+            self.fade_in = std::time::Duration::ZERO;
+            self.held_pos = Some(0.0);
         }
         self.current_buf = Some(buf);
         self.sh().format = format;
         self.loaded = true;
-        self.held_pos = None;
         self.sh().loading = false;
         if let Some(l) = self.wave.listen.as_mut().filter(|_| !paused) {
             l.go();
@@ -149,6 +154,7 @@ impl Engine {
             self.play_from_queue();
         } else {
             self.sh().loading = false;
+            self.release_output();
         }
     }
 }

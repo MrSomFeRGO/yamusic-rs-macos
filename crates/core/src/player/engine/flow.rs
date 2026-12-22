@@ -201,6 +201,7 @@ impl Engine {
                 if self.q.list.is_some() {
                     self.paused = true;
                 }
+                self.release_output();
                 self.gen += 1;
                 let mut s = self.sh();
                 s.track = None;
