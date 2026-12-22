@@ -14,10 +14,13 @@ component TabIcon inherits Rectangle {
     in property <color> tint;
     in property <bool> rail;
     in property <bool> selected;
+    // На телефоне ячейка шире иконки: четверть панели и все 64 dp (#324).
+    in property <length> cell-width: 48px;
+    in property <length> cell-height: 48px;
     callback clicked();
 
-    width: root.rail ? 80px : 48px;
-    height: root.rail ? 60px : 48px;
+    width: root.rail ? 80px : root.cell-width;
+    height: root.rail ? 60px : root.cell-height;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
@@ -667,14 +670,22 @@ export component App inherits EdgeSwipeGuard {
             width: 1px;
             background: Pages.shown ? T.line : #ffffff1a;
         }
+        // Полоса жестов под вкладками только забирает касание, вкладку не переключает.
+        if !root.rail: TouchArea {
+            y: 64px;
+            width: parent.width;
+            height: max(0px, parent.height - 64px);
+        }
         for item[i] in [
             { icon: root.icons.tab-wave, label: "Моя волна" },
             { icon: root.icons.tab-home, label: "Обзор" },
             { icon: root.icons.tab-concerts, label: "Концерты" },
             { icon: root.icons.tab-collection, label: "Коллекция" }
         ]: TabIcon {
-            x: root.rail ? (nav.width - self.width) / 2 : (nav.width / 4) * (i + 0.5) - self.width / 2;
-            y: root.rail ? (nav.height - 4 * self.height) / 2 + i * self.height : 8px;
+            x: root.rail ? (nav.width - self.width) / 2 : (nav.width / 4) * i;
+            y: root.rail ? (nav.height - 4 * self.height) / 2 + i * self.height : 0px;
+            cell-width: nav.width / 4;
+            cell-height: 64px;
             icon: item.icon;
             label: item.label;
             rail: root.rail;
