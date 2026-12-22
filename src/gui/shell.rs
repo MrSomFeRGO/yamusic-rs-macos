@@ -603,6 +603,9 @@ pub(super) fn set_icons(ui: &AppWindow, sprite: &Sprite) {
     icons.set_play_filled_xl(get("play_filled_xl"));
     icons.set_edit(get("edit_xxs"));
     icons.set_close_xs(get("close_xs"));
+    icons.set_close_xxxs(get("close_xxxs"));
+    icons.set_downloaded_small(get("downloaded_xxs"));
+    icons.set_m_private(get("eye_crossed_xxs"));
     icons.set_upload(get("upload_xxs"));
 }
 

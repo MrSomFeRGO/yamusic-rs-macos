@@ -111,6 +111,7 @@ impl Ctx {
             num: 0,
             date: SharedString::new(),
             soon: false,
+            dl_state: 0,
         }
     }
 

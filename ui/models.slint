@@ -35,6 +35,8 @@ export struct TrackItem {
     // Дата выпуска на странице подкаста — вместо исполнителей; «Сегодня» и «Вчера» подсвечены.
     date: string,
     soon: bool,
+    // Статус скачивания трека на странице списка: 0 — нет, 1 — скачан, 2 — качается.
+    dl-state: int,
 }
 
 // Заголовок «Диск N» («Сезон N» у подкаста) в списке альбома: место среди строк и текст.
@@ -183,6 +185,7 @@ export struct MenuEntry {
     icon: image,
     submenu: bool,
     checked: bool,
+    toggle: bool,
     // Черта над пунктом, как `divider` в VibeContextMenu оригинала.
     divider: bool,
     lit: bool,

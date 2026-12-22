@@ -273,7 +273,9 @@ impl Ctx {
             let liked_playlists = api.liked_playlist_keys(&uid);
             let liked_waves = api.liked_waves();
             let experiments = api.experiments_on();
-            let less_ai = api.account_settings().ok().and_then(|v| v.get("aiContentReductionEnabled").and_then(|b| b.as_bool()));
+            let settings = api.account_settings().ok();
+            let less_ai = settings.as_ref().and_then(|v| v.get("aiContentReductionEnabled").and_then(|b| b.as_bool()));
+            let likes_private = settings.as_ref().and_then(|v| v.get("userMusicVisibility").and_then(|s| s.as_str())).map(|s| s == "private");
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
                     let Some(ui) = weak.upgrade() else { return };
@@ -316,6 +318,9 @@ impl Ctx {
                     if let Some(on) = less_ai {
                         yamusic_core::api::LESS_AI.store(on, std::sync::atomic::Ordering::Relaxed);
                         app.set_less_ai(on);
+                    }
+                    if let Some(private) = likes_private {
+                        c.st.borrow_mut().likes_private = private;
                     }
                 })
             });

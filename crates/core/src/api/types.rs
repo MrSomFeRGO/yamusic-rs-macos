@@ -225,6 +225,7 @@ pub struct Playlist {
     pub track_count: u64,
     /// Собран Яндексом для пользователя («Премьера», «Мой 2026»): у владельца служебное имя.
     pub generated: bool,
+    pub private: bool,
 }
 
 impl Playlist {
@@ -783,6 +784,7 @@ pub(super) fn parse_playlist(v: &Value) -> Option<Playlist> {
         track_count: v.get("trackCount").and_then(|c| c.as_u64()).unwrap_or(0),
         generated: v.get("generatedPlaylistType").is_some_and(|t| !t.is_null())
             || owner.is_some_and(|o| str_of(o, "login").starts_with("yamusic-")),
+        private: v.get("visibility").and_then(|x| x.as_str()) == Some("private"),
     })
 }
 
@@ -1257,5 +1259,15 @@ mod tests {
         assert_eq!(room.name, "A x B");
         assert_eq!(room.avatars, vec![Some("a/%%".to_string()), None]);
         assert_eq!(room.station(), "multivibe:x,multivibe:y");
+    }
+
+    #[test]
+    fn parse_playlist_reads_visibility() {
+        let priv_pl = parse_playlist(&json!({"uid": 10, "kind": 3, "title": "Мне нравится", "visibility": "private"})).unwrap();
+        assert!(priv_pl.private);
+        let pub_pl = parse_playlist(&json!({"uid": 10, "kind": 5, "title": "Рок", "visibility": "public"})).unwrap();
+        assert!(!pub_pl.private);
+        let def_pl = parse_playlist(&json!({"uid": 10, "kind": 6, "title": "По умолчанию"})).unwrap();
+        assert!(!def_pl.private);
     }
 }
