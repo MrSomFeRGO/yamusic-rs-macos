@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use super::client::{now, sign, Api, CLASSIC};
 use super::types::{
     album_card, album_tracks, artist_card, cards, parse_album, parse_artist, parse_credits, parse_lrc, parse_playlist, parse_track,
-    plain_text, playlist_card, release_card, results, s, str_of, Album, Artist, ArtistFull, Card, ChartTrack, Lyrics, Res, Search,
-    SearchLanding, Track, TrackInfo,
+    plain_text, playlist_card, release_card, results, s, search_history, str_of, Album, Artist, ArtistFull, Card, ChartTrack, Lyrics, Res,
+    Search, SearchLanding, Track, TrackInfo,
 };
 
 /// Названия жанров по id, для классического интерфейса.
@@ -96,8 +96,18 @@ impl Api {
                         .collect()
                 })
                 .unwrap_or_default(),
-            history: cards(&self.get_raw("/landing-blocks/history").unwrap_or_default()),
+            history: search_history(&self.get_raw("/landing-blocks/history").unwrap_or_default()),
         })
+    }
+
+    /// Очистить историю поиска пользователя.
+    pub fn clear_search_history(&self, uid: &str) -> Res<()> {
+        let (status, text) = self.send_text(self.desktop_req(Method::GET, &format!("/users/{uid}/search-history/clear")))?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {status}: {}", text.chars().take(120).collect::<String>()))
+        }
     }
 
     pub fn artist_full(&self, id: &str) -> Res<ArtistFull> {

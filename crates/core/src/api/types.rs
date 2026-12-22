@@ -444,6 +444,29 @@ pub struct ChartTrack {
     pub progress: String,
 }
 
+/// Элемент истории поиска: трек или карточка сущности.
+#[derive(Clone, Debug)]
+pub enum SearchHistoryEntry {
+    Track(Track),
+    Card(Card),
+}
+
+impl SearchHistoryEntry {
+    pub fn track(&self) -> Option<&Track> {
+        match self {
+            Self::Track(t) => Some(t),
+            Self::Card(_) => None,
+        }
+    }
+
+    pub fn to_card(&self) -> Card {
+        match self {
+            Self::Track(t) => track_card(t),
+            Self::Card(c) => c.clone(),
+        }
+    }
+}
+
 /// Страница поиска до ввода запроса — блоки скелета `Search`.
 #[derive(Clone, Debug, Default)]
 pub struct SearchLanding {
@@ -452,7 +475,7 @@ pub struct SearchLanding {
     pub missed: Vec<Card>,
     pub new_playlists: Vec<Card>,
     pub chart: Vec<ChartTrack>,
-    pub history: Vec<Card>,
+    pub history: Vec<SearchHistoryEntry>,
 }
 
 /// Страница исполнителя — блоки скелета `artist_web`.
@@ -950,11 +973,29 @@ pub(super) fn merged(data: &Value, key: &str) -> Option<Value> {
     Some(v)
 }
 
+fn track_card(t: &Track) -> Card {
+    Card {
+        title: t.title.clone(),
+        subtitle: t.artists.clone(),
+        year: String::new(),
+        likes: None,
+        covers: t.cover.iter().cloned().collect(),
+        round: false,
+        explicit: t.explicit,
+        target: match &t.album_id {
+            Some(a) => format!("track:{}:{a}", t.id),
+            None => format!("track:{}", t.id),
+        },
+        kind: String::new(),
+        lines: Default::default(),
+    }
+}
+
 pub fn parse_card(it: &Value) -> Option<Card> {
     let d = it.get("data")?;
     let explicit = |v: &Value| v.get("contentWarning").and_then(|c| c.as_str()) == Some("explicit");
     Some(match it.get("type")?.as_str()? {
-        "album_item" => {
+        "album_item" | "non_music_album_item" => {
             let v = merged(d, "album")?;
             let a = parse_album(&v)?;
             Card {
@@ -1001,24 +1042,7 @@ pub fn parse_card(it: &Value) -> Option<Card> {
                 lines: Default::default(),
             }
         }
-        "track_item" => {
-            let t = parse_track(d.get("track")?)?;
-            Card {
-                title: t.title.clone(),
-                subtitle: t.artists.clone(),
-                year: String::new(),
-                likes: None,
-                covers: t.cover.iter().cloned().collect(),
-                round: false,
-                explicit: t.explicit,
-                target: match &t.album_id {
-                    Some(a) => format!("track:{}:{a}", t.id),
-                    None => format!("track:{}", t.id),
-                },
-                kind: String::new(),
-                lines: Default::default(),
-            }
-        }
+        "track_item" => track_card(&parse_track(d.get("track")?)?),
         "mix_card_item" => Card {
             title: str_of(d, "title"),
             subtitle: String::new(),
@@ -1041,6 +1065,22 @@ pub fn parse_card(it: &Value) -> Option<Card> {
 
 pub(super) fn cards(v: &Value) -> Vec<Card> {
     v.get("items").and_then(|i| i.as_array()).map(|a| a.iter().filter_map(parse_card).collect()).unwrap_or_default()
+}
+
+pub(super) fn search_history(v: &Value) -> Vec<SearchHistoryEntry> {
+    v.get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|it| {
+            if it.get("type").and_then(Value::as_str) == Some("track_item") {
+                let track = merged(it.get("data")?, "track")?;
+                parse_track(&track).map(SearchHistoryEntry::Track)
+            } else {
+                parse_card(it).map(SearchHistoryEntry::Card)
+            }
+        })
+        .collect()
 }
 
 pub(super) fn tabs<T>(v: &Value, key: &str, f: fn(&Value) -> Option<T>) -> Vec<(String, Vec<T>)> {
@@ -1269,5 +1309,25 @@ mod tests {
         assert!(!pub_pl.private);
         let def_pl = parse_playlist(&json!({"uid": 10, "kind": 6, "title": "По умолчанию"})).unwrap();
         assert!(!def_pl.private);
+    }
+
+    #[test]
+    fn search_history_keeps_tracks_and_entities() {
+        let v = json!({
+            "items": [
+                {"type": "track_item", "data": {"track": {"id": 42, "title": "Pray For Me", "version": "Remix", "durationMs": 211000, "contentWarning": "explicit", "artists": [{"id": 7, "name": "The Weeknd"}], "albums": [{"id": 9}]}}},
+                {"type": "artist_item", "data": {"artist": {"id": 7, "name": "The Weeknd"}}},
+                {"type": "non_music_album_item", "data": {"album": {"id": 15, "title": "Подкаст", "type": "podcast"}}}
+            ]
+        });
+        let items = search_history(&v);
+        assert_eq!(items.len(), 3);
+        let t = items[0].track().expect("track");
+        assert_eq!((t.id.as_str(), t.version.as_str(), t.duration_ms, t.explicit), ("42", "Remix", 211000, true));
+        assert_eq!(items[0].to_card().target, "track:42:9");
+        assert_eq!(items[1].to_card().target, "artist:7");
+        assert!(items[1].to_card().round);
+        assert_eq!(items[2].to_card().target, "album:15");
+        assert_eq!(items[2].to_card().kind, "podcast");
     }
 }

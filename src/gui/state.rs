@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer, Timer};
-use yamusic_core::api::{target, Album, Card, Pin, Playlist, RadioStation, Track};
+use yamusic_core::api::{target, Album, Card, Pin, Playlist, RadioStation, SearchHistoryEntry, Track};
 use yamusic_core::config::Config;
 use yamusic_core::data::net_store::{Data, Net};
 use yamusic_core::player::trailer::Trailer;
@@ -135,6 +135,7 @@ pub(super) struct SearchState {
     pub results: Vec<Track>,
     pub timer: Option<Timer>,
     pub chart: Vec<Track>,
+    pub history: Vec<SearchHistoryEntry>,
 }
 
 #[derive(Default)]

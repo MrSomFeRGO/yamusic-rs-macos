@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use yamusic_core::api::{target, Api, Track};
+use yamusic_core::api::{target, Api, SearchHistoryEntry, Track};
 use yamusic_core::config::log;
 use yamusic_core::data::net_store::{Data, Net};
 use yamusic_core::fmt::mmss;
@@ -504,6 +504,7 @@ impl Ctx {
             "ar-popular" => self.st.borrow().artist.tracks.get(i).cloned(),
             "chart" => self.st.borrow().search.chart.get(i).cloned(),
             "results" => self.st.borrow().search.results.get(i).cloned(),
+            "search-history" => self.st.borrow().search.history.get(i).and_then(SearchHistoryEntry::track).cloned(),
             "history" => self.history_track(i),
             "track-card" => self.track_card_similar(i),
             "queue" => self.player.state().upcoming.get(i).cloned(),

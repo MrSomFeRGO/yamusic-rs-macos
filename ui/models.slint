@@ -94,6 +94,16 @@ export struct ChartRow {
     trend: int,
 }
 
+// Строка истории поиска: трек (`is-track`) или сущность (артист, альбом, плейлист).
+export struct SearchHistoryRow {
+    is-track: bool,
+    track: TrackItem,
+    round: bool,
+    subtitle: string,
+    playlist-target: string,
+    has-menu: bool,
+}
+
 // Строка истории. kind: 0 — день, 1 — откуда слушали, 2 — трек, 3 — трек альбома с номером.
 export struct HistRow {
     kind: int,

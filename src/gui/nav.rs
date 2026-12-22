@@ -306,6 +306,7 @@ impl Ctx {
                     f(&app, ModelRc::default());
                 }
                 app.set_search_chart(ModelRc::default());
+                app.set_search_history_rows(ModelRc::default());
                 app.set_sr_tracks(ModelRc::default());
             }
             Page::Collection => {
