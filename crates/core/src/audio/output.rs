@@ -90,7 +90,10 @@ fn fill<T: SizedSample + FromSample<f32>>(data: &mut [T], mixer: &mut DynamicMix
 }
 
 pub struct Output {
+    #[cfg(not(test))]
     _stream: cpal::Stream,
+    #[cfg(test)]
+    _stream: Option<cpal::Stream>,
     mixer: Arc<DynamicMixerController<f32>>,
     sample_rate: u32,
     broken: Arc<AtomicBool>,
@@ -163,7 +166,17 @@ impl Output {
         .map_err(StreamError::BuildStreamError)?;
         stream.play().map_err(StreamError::PlayStreamError)?;
         TAP.rate.store(sample_rate, Ordering::Relaxed);
+        #[cfg(test)]
+        let stream = Some(stream);
         Ok(Output { _stream: stream, mixer, sample_rate, broken })
+    }
+
+    /// Микшер без звуковой карты. Тест сам решает, когда читать первые сэмплы.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, DynamicMixer<f32>) {
+        let sample_rate = 44100;
+        let (mixer, samples) = dynamic_mixer::mixer(2, sample_rate);
+        (Self { _stream: None, mixer, sample_rate, broken: Arc::default() }, samples)
     }
 
     pub fn sample_rate(&self) -> u32 {

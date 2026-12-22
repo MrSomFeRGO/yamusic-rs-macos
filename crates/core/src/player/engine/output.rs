@@ -72,9 +72,27 @@ const STALL_LIMIT: Duration = Duration::from_secs(3);
 /// Если выход снова сломался быстрее этого, не переоткрываем его, а ставим паузу до Play.
 const BROKEN_AGAIN: Duration = Duration::from_secs(30);
 
+// После естественного конца clear() оставляет в rodio позицию предыдущего трека
+// до первого чтения нового источника. У нового Sink свой счётчик на том же выходе.
+pub(super) fn prepare_sink(sink: &mut Sink, create: impl FnOnce() -> Sink) {
+    sink.clear();
+    if !sink.get_pos().is_zero() {
+        *sink = create();
+        sink.pause();
+    }
+}
+
 impl Engine {
     pub(super) fn sink(&self) -> Option<&Sink> {
         self.audio.as_ref().map(|(_, s)| s)
+    }
+
+    pub(super) fn track_sink(&mut self) -> Option<&Sink> {
+        let gain = self.gain();
+        let (out, sink) = self.audio.as_mut()?;
+        prepare_sink(sink, || out.sink());
+        sink.set_volume(gain);
+        Some(sink)
     }
 
     pub(super) fn ensure_audio(&mut self) -> bool {
@@ -209,6 +227,7 @@ impl Engine {
             self.held_pos = Some(pos);
             if !self.paused {
                 self.paused = true;
+                self.publish_status();
                 if let Some(l) = &mut self.wave.listen {
                     l.stop();
                     l.pause = true;

@@ -65,6 +65,8 @@ pub(super) struct PlaylistSlot {
 
 #[derive(Clone, Debug)]
 pub struct Track {
+    /// Позиция в исходном списке плеера до перемешивания. У добавленных вручную — `usize::MAX`.
+    pub(crate) queue_index: usize,
     /// Ревизия и серверная позиция строки, выбранной пользователем.
     pub(super) playlist_slot: Option<Box<PlaylistSlot>>,
     pub id: String,
@@ -387,6 +389,8 @@ pub struct Batch {
     pub batch_id: String,
     /// Сессия ротора, в которой получены треки (пусто — старый API станций).
     pub session: String,
+    /// Параметры новой сессии волны. В следующих пакетах не повторяются.
+    pub seeds: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -597,6 +601,7 @@ pub fn parse_track(v: &Value) -> Option<Track> {
     let li = v.get("lyricsInfo");
     let flag = |k: &str| li.and_then(|l| l.get(k)).and_then(|x| x.as_bool()).unwrap_or(false);
     Some(Track {
+        queue_index: usize::MAX,
         playlist_slot: None,
         id,
         album_id: album.and_then(|a| s(a.get("id"))),
@@ -797,7 +802,7 @@ pub(super) fn parse_batch(v: &Value, session: String) -> Res<Batch> {
     if tracks.is_empty() {
         return Err("волна вернула пустой список".into());
     }
-    Ok(Batch { tracks, liked, batch_id, session })
+    Ok(Batch { tracks, liked, batch_id, session, seeds: Vec::new() })
 }
 
 /// Карточка альбома в сетке: под названием исполнители и «2026 · Сингл».
