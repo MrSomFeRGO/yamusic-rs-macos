@@ -768,29 +768,46 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
                 ww.set_min_inner_size(Some(LogicalSize::new(960.0, 640.0)));
             });
             sync_titlebar(&ui);
-            match pl.normal.take() {
-                Some((pos, size, max)) => {
-                    w.set_size(if max { pl.restored.get().unwrap_or(size) } else { size });
-                    if let Some(pos) = pos {
-                        w.set_position(pos);
-                        // Оконный менеджер X11 может сдвинуть окно, пока применяет новый размер.
-                        #[cfg(target_os = "linux")]
-                        {
-                            let weak = weak.clone();
-                            Timer::single_shot(Duration::from_millis(150), move || {
-                                let Some(ui) = weak.upgrade() else { return };
-                                if !ui.global::<App>().get_mini() && window_pos(ui.window()) != Some(pos) {
-                                    ui.window().set_position(pos);
-                                }
-                            });
+            let (target, pos, max) = match pl.normal.take() {
+                Some((pos, size, max)) => (if max { pl.restored.get().unwrap_or(size) } else { size }, pos, max),
+                None => (slint::LogicalSize::new(1280.0, 800.0).to_physical(w.scale_factor()), None, false),
+            };
+            w.set_size(target);
+            if let Some(pos) = pos {
+                w.set_position(pos);
+                // Оконный менеджер X11 может сдвинуть окно, пока применяет новый размер.
+                #[cfg(target_os = "linux")]
+                {
+                    let weak = weak.clone();
+                    Timer::single_shot(Duration::from_millis(150), move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        if !ui.global::<App>().get_mini() && window_pos(ui.window()) != Some(pos) {
+                            ui.window().set_position(pos);
                         }
-                    }
-                    if max {
-                        w.set_maximized(true);
-                        app.set_maximized(true);
-                    }
+                    });
                 }
-                None => w.set_size(slint::LogicalSize::new(1280.0, 800.0)),
+            }
+            if max {
+                w.set_maximized(true);
+                app.set_maximized(true);
+            }
+            // Смена рамки и ответ композитора приходят уже после запроса и оставляют
+            // обычное окно размером с плашку. Повторяем сохранённый размер, когда это уляжется.
+            #[cfg(target_os = "linux")]
+            if !max {
+                let weak = weak.clone();
+                Timer::single_shot(Duration::from_millis(150), move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    let w = ui.window();
+                    if ui.global::<App>().get_mini() || window_maximized(w) {
+                        return;
+                    }
+                    let cur = w.size();
+                    let k = w.scale_factor();
+                    if cur.width as f32 + 32.0 * k < target.width as f32 || cur.height as f32 + 32.0 * k < target.height as f32 {
+                        w.set_size(target);
+                    }
+                });
             }
         }
         after_window_mode_change(&ui);
