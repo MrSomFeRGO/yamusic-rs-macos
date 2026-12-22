@@ -145,6 +145,43 @@ impl Engine {
         }
     }
 
+    pub(super) fn transfer_device(&mut self, target: Option<String>, done: Box<dyn FnOnce(crate::api::Res<()>) + Send>) {
+        let Some(api) = self.api.clone() else {
+            done(Err("нет входа".into()));
+            return;
+        };
+        if let Some(target_id) = target {
+            let now = if self.ynison.session.is_some() {
+                self.publish_status();
+                None
+            } else {
+                self.ynison_now().map(|mut n| {
+                    n.playback.paused = false;
+                    n
+                })
+            };
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let res = crate::api::ynison::transfer(api.token(), &crate::api::ynison::device_id(), &target_id, now);
+                if res.is_ok() {
+                    let _ = tx.send(Msg::TransferOut);
+                }
+                done(res);
+            });
+            return;
+        }
+        if !self.paused && self.ynison.session.is_some() {
+            done(Ok(()));
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let ctl = format!("{}-ctl", crate::api::ynison::device_id());
+            let res = crate::api::ynison::playing(api.token(), &ctl).and_then(|p| resolve_playing(&api, p));
+            let _ = tx.send(Msg::Claimed { res, done });
+        });
+    }
+
     pub(super) fn tick_ynison(&mut self) {
         self.poll_ynison();
         let now = Instant::now();

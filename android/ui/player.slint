@@ -167,6 +167,7 @@ export component Player inherits Rectangle {
     callback open-pick();
     callback open-timer();
     callback open-quality();
+    callback open-devices();
 
     // Ширина обложки и низ обложки: от него отсчитано всё, что ниже.
     property <length> side: 28px;
@@ -937,6 +938,9 @@ export component Player inherits Rectangle {
         width: 48px;
         height: 48px;
         DeviceIcon { }
+        TouchArea {
+            clicked => { root.open-devices(); }
+        }
     }
     IconButton {
         x: root.width - 47.8px;

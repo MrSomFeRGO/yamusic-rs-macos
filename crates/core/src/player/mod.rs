@@ -145,6 +145,8 @@ pub enum Cmd {
     Crossfade(Duration),
     /// Приложение закрывается: записать в Ynison, где остановились, и ответить.
     Leave(Sender<()>),
+    /// Перевести воспроизведение на другое устройство (`Some(id)`) или забрать на это (`None`).
+    TransferDevice(Option<String>, Box<dyn FnOnce(Res<()>) + Send>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -189,6 +191,8 @@ enum Msg {
     Prefetch { request: u64, key: PrefetchKey, res: Res<Audio> },
     Resume(u64, Res<Option<Resume>>),
     Remote { request: u64, paused: bool, res: Res<Option<Resume>> },
+    TransferOut,
+    Claimed { res: Res<Option<Resume>>, done: Box<dyn FnOnce(Res<()>) + Send> },
     PlaySent,
 }
 

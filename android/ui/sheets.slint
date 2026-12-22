@@ -1,6 +1,6 @@
 // Шторки плеера на светлом фоне: меню трека, настройки звука, таймер сна.
 
-import { Now, Sheet, Cover, QualityOption, T } from "common.slint";
+import { Now, Sheet, Cover, QualityOption, DeviceIcon, T } from "common.slint";
 import { Pages } from "pages.slint";
 
 component MenuItem inherits Rectangle {
@@ -680,6 +680,108 @@ export component QualitySheet inherits Sheet {
         text: "Для медленного интернета, с минимальным расходом трафика";
         checked: Now.quality == 3;
         clicked => { Now.set-quality(3); }
+    }
+}
+
+component DeviceItem inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> active;
+    callback clicked();
+    height: 64px;
+    DeviceIcon {
+        x: 16px;
+        y: 20px;
+        tint: T.fg.with-alpha(0.85);
+    }
+    Text {
+        x: 52px;
+        y: 12px;
+        width: max(0px, parent.width - 96px);
+        text: root.title;
+        color: T.fg;
+        font-size: 16px;
+        font-weight: 500;
+        overflow: elide;
+    }
+    Text {
+        x: 52px;
+        y: 34px;
+        width: max(0px, parent.width - 96px);
+        text: root.subtitle;
+        color: T.fg.with-alpha(0.55);
+        font-size: 13px;
+        overflow: elide;
+    }
+    if root.active: Image {
+        x: parent.width - 40px;
+        y: 20px;
+        width: 24px;
+        height: 24px;
+        source: Now.icons.check;
+        colorize: T.fg;
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+/// Выбор активного устройства воспроизведения через Ynison.
+export component DevicesSheet inherits Sheet {
+    panel-height: Now.devices.length == 0 ? 236px : 176px + Now.devices.length * 65px;
+    Text {
+        y: 30px;
+        width: parent.width;
+        text: "Слушать на устройстве";
+        color: T.fg;
+        font-family: "YS Music Headline";
+        font-weight: 700;
+        font-size: 22px;
+        horizontal-alignment: center;
+    }
+    Rectangle {
+        x: 12px;
+        y: 80px;
+        width: parent.width - 24px;
+        height: 64px + Now.devices.length * 65px;
+        border-radius: 12px;
+        background: T.fg.with-alpha(0.06);
+        VerticalLayout {
+            DeviceItem {
+                title: "Этот телефон";
+                subtitle: "Текущее устройство";
+                active: !Now.remote-device-active;
+                clicked => {
+                    root.open = false;
+                    Now.select-device(-1);
+                }
+            }
+            for dev[i] in Now.devices: VerticalLayout {
+                Rectangle {
+                    height: 1px;
+                    background: T.fg.with-alpha(0.08);
+                }
+                DeviceItem {
+                    title: dev.title;
+                    subtitle: dev.subtitle;
+                    active: dev.active;
+                    clicked => {
+                        root.open = false;
+                        Now.select-device(i);
+                    }
+                }
+            }
+        }
+    }
+    if Now.devices.length == 0: Text {
+        x: 20px;
+        y: 158px;
+        width: parent.width - 40px;
+        text: Now.devices-loading ? "Ищем устройства…" : Now.devices-hint;
+        color: T.fg.with-alpha(0.55);
+        font-size: 14px;
+        wrap: word-wrap;
+        horizontal-alignment: center;
     }
 }
 

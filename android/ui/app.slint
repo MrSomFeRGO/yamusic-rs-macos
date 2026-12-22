@@ -1,12 +1,12 @@
 // Фон «Моей волны» рисует OpenGL под прозрачным окном.
 
-import { Icons, WheelCard, Row, ArtistCard, Now, Cover, T } from "common.slint";
+import { Icons, WheelCard, Row, ArtistCard, DeviceRow, Now, Cover, T } from "common.slint";
 import { Player } from "player.slint";
-import { MenuSheet, QualitySheet, TimerSheet, TrackSheet, PickSheet, ArtistsSheet, AboutSheet, SortSheet } from "sheets.slint";
+import { MenuSheet, QualitySheet, DevicesSheet, TimerSheet, TrackSheet, PickSheet, ArtistsSheet, AboutSheet, SortSheet } from "sheets.slint";
 import { Prof, ProfileScreens, AboutPage, LogoutSheet } from "profile.slint";
 import { Pages, PageView, MiniPlayer, PCard, PRow, PBlock, PPage } from "pages.slint";
 
-export { Icons, WheelCard, Row, ArtistCard, Now, Pages, PCard, PRow, PBlock, PPage, Prof, T }
+export { Icons, WheelCard, Row, ArtistCard, DeviceRow, Now, Pages, PCard, PRow, PBlock, PPage, Prof, T }
 
 component TabIcon inherits Rectangle {
     in property <image> icon;
@@ -717,6 +717,10 @@ export component App inherits EdgeSwipeGuard {
             open-pick => { Pages.pick-current(); }
             open-timer => { timer.open = true; }
             open-quality => { quality.open = true; }
+            open-devices => {
+                devices.open = true;
+                Now.load-devices();
+            }
         }
     }
     menu := MenuSheet {
@@ -748,6 +752,10 @@ export component App inherits EdgeSwipeGuard {
         height: root.height;
     }
     quality := QualitySheet {
+        width: root.width;
+        height: root.height;
+    }
+    devices := DevicesSheet {
         width: root.width;
         height: root.height;
     }
@@ -810,6 +818,8 @@ export component App inherits EdgeSwipeGuard {
                 menu.open = false;
             } else if quality.open {
                 quality.open = false;
+            } else if devices.open {
+                devices.open = false;
             } else if timer.open {
                 timer.open = false;
             } else if player.lyrics-full {

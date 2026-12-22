@@ -1837,9 +1837,23 @@ export component PageView inherits Rectangle {
         background: T.bg;
         border-width: 1.5px;
         border-color: #d9c6ff;
+        TouchArea {
+            x: 50px;
+            y: 0;
+            width: parent.width - 50px;
+            height: parent.height;
+            clicked => {
+                if query-input.has-focus {
+                    query-input.clear-focus();
+                }
+                query-input.focus();
+            }
+        }
         Rectangle {
             x: 2px;
+            y: 0;
             width: 48px;
+            height: parent.height;
             Path {
                 width: 24px;
                 height: 24px;
@@ -1853,9 +1867,23 @@ export component PageView inherits Rectangle {
                 clicked => { Pages.back(); }
             }
         }
+        // До пробела Android держит слово в preedit, не в text. Без этой проверки подсказка
+        // остаётся поверх набора.
+        if Pages.query == "" && query-input.preedit-text == "": Text {
+            x: 50px;
+            y: 0;
+            width: parent.width - 66px;
+            height: parent.height;
+            text: "Трек, альбом, исполнитель, подкаст";
+            color: T.fg.with-alpha(0.40);
+            font-size: 17px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
         FocusScope {
-            x: 48px;
-            width: parent.width - 64px;
+            x: 50px;
+            y: 0;
+            width: parent.width - 66px;
             height: parent.height;
             capture-key-pressed(e) => {
                 if e.text == Key.Back {
@@ -1865,26 +1893,23 @@ export component PageView inherits Rectangle {
                 reject
             }
             query-input := TextInput {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
                 text <=> Pages.query;
                 color: T.fg;
                 font-size: 17px;
                 vertical-alignment: center;
                 single-line: true;
+                init => {
+                    if Pages.query == "" {
+                        self.focus();
+                    }
+                }
                 edited => { Pages.search-edited(self.text); }
                 accepted => { Pages.search-submit(self.text); }
             }
-        }
-        // До пробела Android держит слово в preedit, не в text. Без этой проверки подсказка
-        // остаётся поверх набора.
-        if Pages.query == "" && query-input.preedit-text == "": Text {
-            x: 50px;
-            width: parent.width - 64px;
-            height: parent.height;
-            text: "Трек, альбом, исполнитель, подкаст";
-            color: T.fg.with-alpha(0.40);
-            font-size: 17px;
-            vertical-alignment: center;
-            overflow: elide;
         }
     }
 

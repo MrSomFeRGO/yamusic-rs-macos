@@ -401,6 +401,34 @@ fn bind_player(ui: &App, player: &Player, sleep: &Rc<RefCell<SleepTimer>>) {
     });
     let s = sleep.clone();
     now.on_stop_timer(move || *s.borrow_mut() = SleepTimer::default());
+    now.on_load_devices(now::load_devices);
+    let p = player.clone();
+    now.on_select_device(move |i| {
+        if i < 0 {
+            p.send(Cmd::TransferDevice(
+                None,
+                Box::new(|res| match res {
+                    Ok(()) => {
+                        let _ = slint::invoke_from_event_loop(|| now::mark_active_device(None));
+                    }
+                    Err(e) => toast(format!("Не удалось переключить: {e}")),
+                }),
+            ));
+            return;
+        }
+        let Some(dev) = now::device(i as usize) else { return };
+        let (id, title) = (dev.id, dev.title);
+        p.send(Cmd::TransferDevice(
+            Some(id.clone()),
+            Box::new(move |res| match res {
+                Ok(()) => {
+                    toast(format!("Воспроизведение переведено на «{title}»"));
+                    let _ = slint::invoke_from_event_loop(move || now::mark_active_device(Some(&id)));
+                }
+                Err(e) => toast(format!("Не удалось переключить: {e}")),
+            }),
+        ));
+    });
 }
 
 /// Качество из настроек → пункт шторки. «Автоматическое» хранится как 3, на десктопе его нет.

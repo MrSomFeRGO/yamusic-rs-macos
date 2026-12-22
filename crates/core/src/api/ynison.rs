@@ -68,6 +68,40 @@ fn load_device_id() -> String {
     id
 }
 
+/// Устройство из Ynison, на которое можно перевести воспроизведение.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub active: bool,
+}
+
+/// Список других доступных устройств воспроизведения в аккаунте.
+pub fn devices(token: &str, my_id: &str) -> Res<Vec<Device>> {
+    let ctl = format!("{my_id}-ctl");
+    let (mut ws, state) = connect_with(token, &ctl, None, true)?;
+    let _ = ws.close(None);
+    Ok(parse_devices(&state, my_id))
+}
+
+/// Перевести активное воспроизведение на устройство `target_id`.
+pub fn transfer(token: &str, my_id: &str, target_id: &str, now: Option<Now>) -> Res<()> {
+    let ctl = format!("{my_id}-ctl");
+    let (mut ws, state) = connect_with(token, &ctl, None, true)?;
+    let mut ts = session::now_ms();
+    let active = state["active_device_id_optional"].as_str().unwrap_or_default();
+    if let Some(now) = now.filter(|_| active.is_empty() || active == my_id) {
+        send_json(&mut ws, player_request(&ctl, ts, Some(&now), now.playback))?;
+        check_error(&read_json(&mut ws)?)?;
+        ts += 1;
+    }
+    send_json(&mut ws, transfer_request(&ctl, ts, target_id))?;
+    check_error(&read_json(&mut ws)?)?;
+    let _ = ws.close(None);
+    Ok(())
+}
+
 /// Состояние плеера с сервера. Подключаемся «тенью»: в списке устройств нас не видно, и чужое
 /// состояние мы не перезаписываем.
 pub fn playing(token: &str, device_id: &str) -> Res<Playing> {
@@ -217,8 +251,25 @@ fn request(device_id: &str, ts: u64) -> Value {
     })
 }
 
+fn transfer_request(device_id: &str, ts: u64, target_id: &str) -> Value {
+    let mut msg = request(device_id, ts);
+    msg["update_active_device"] = json!({ "device_id_optional": target_id });
+    msg
+}
+
+fn check_error(state: &Value) -> Res<()> {
+    match state.get("error").filter(|e| !e.is_null()) {
+        Some(e) => Err(format!("ynison: {e}")),
+        None => Ok(()),
+    }
+}
+
 /// Соединение с Ynison и текущее состояние, которое сервер присылает первым.
 fn connect(token: &str, device_id: &str, active: Option<f32>) -> Res<(Socket, Value)> {
+    connect_with(token, device_id, active, false)
+}
+
+fn connect_with(token: &str, device_id: &str, active: Option<f32>, controller: bool) -> Res<(Socket, Value)> {
     let info = json!({ "app_name": APP, "type": DEVICE.1 }).to_string();
     let mut protocol = json!({ "Ynison-Device-Id": device_id, "Ynison-Device-Info": info });
     let mut redirect = open(REDIRECT, token, &protocol)?;
@@ -229,7 +280,7 @@ fn connect(token: &str, device_id: &str, active: Option<f32>) -> Res<(Socket, Va
     protocol["Ynison-Session-Id"] = to.get("session_id").cloned().unwrap_or_default();
 
     let mut ws = open(&format!("wss://{host}/ynison_state.YnisonStateService/PutYnisonState"), token, &protocol)?;
-    send_json(&mut ws, hello(device_id, active))?;
+    send_json(&mut ws, hello_with(device_id, active, controller))?;
     let state = read_json(&mut ws)?;
     Ok((ws, state))
 }
@@ -270,7 +321,12 @@ fn read_json(ws: &mut Socket) -> Res<Value> {
 }
 
 /// Первое сообщение: пустая очередь с нулевой версией, поэтому сервер оставляет свою.
+#[cfg_attr(not(test), allow(dead_code))]
 fn hello(device_id: &str, volume: Option<f32>) -> Value {
+    hello_with(device_id, volume, false)
+}
+
+fn hello_with(device_id: &str, volume: Option<f32>, controller: bool) -> Value {
     let player = volume.is_some();
     let version = version(device_id, 0);
     json!({
@@ -297,7 +353,7 @@ fn hello(device_id: &str, volume: Option<f32>) -> Value {
             "device": {
                 "capabilities": {
                     "can_be_player": player,
-                    "can_be_remote_controller": false,
+                    "can_be_remote_controller": controller,
                     "volume_granularity": if player { 100 } else { 0 },
                 },
                 "info": {
@@ -336,6 +392,62 @@ fn shuffle_order(queue: &Value, len: usize) -> Option<Vec<usize>> {
         order.push(i);
     }
     Some(order)
+}
+
+fn device_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "SMART_SPEAKER" => "Умная колонка",
+        "ANDROID" => "Android",
+        "IOS" => "iPhone / iPad",
+        "WEB_DESKTOP" => "Компьютер",
+        "WEB" => "Браузер",
+        "TV" | "ANDROID_TV" | "APPLE_TV" | "WEB_TV" => "Телевизор",
+        "ANDROID_WEAR" => "Часы",
+        _ => "Устройство",
+    }
+}
+
+fn parse_devices(state: &Value, my_id: &str) -> Vec<Device> {
+    let active_id = state["active_device_id_optional"].as_str().unwrap_or_default();
+    let Some(list) = state["devices"].as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for d in list {
+        if d["is_offline"].as_bool() == Some(true)
+            || d["is_shadow"].as_bool() == Some(true)
+            || d["capabilities"]["can_be_player"].as_bool() == Some(false)
+        {
+            continue;
+        }
+        let id = d["info"]["device_id"].as_str().unwrap_or_default();
+        if id.is_empty() || id == my_id {
+            continue;
+        }
+        let raw_kind = d["info"]["type"].as_str().unwrap_or_default();
+        let kind_label = device_kind_label(raw_kind);
+        let raw_title = d["info"]["title"].as_str().unwrap_or_default().trim();
+        let app_name = d["info"]["app_name"].as_str().unwrap_or_default().trim();
+        let title = if !raw_title.is_empty() {
+            raw_title
+        } else if !app_name.is_empty() {
+            app_name
+        } else {
+            kind_label
+        };
+        let kind = if kind_label != title {
+            kind_label
+        } else if !app_name.is_empty() && app_name != title {
+            app_name
+        } else {
+            "Яндекс Музыка"
+        };
+        out.push(Device {
+            id: id.to_string(),
+            title: title.to_string(),
+            kind: kind.to_string(),
+            active: !active_id.is_empty() && active_id == id,
+        });
+    }
+    out
 }
 
 fn parse(state: &Value) -> Option<Playing> {
@@ -394,6 +506,32 @@ mod tests {
             let playing = super::parse(&state);
             assert_eq!(playing.as_ref().and_then(super::Playing::track_id), expected);
         }
+    }
+
+    #[test]
+    fn parse_devices_filters_and_marks_active() {
+        let state = serde_json::json!({
+            "active_device_id_optional": "spk",
+            "devices": [
+                {"info": {"device_id": "me", "type": "ANDROID", "title": "RS"}, "capabilities": {"can_be_player": true}},
+                {"info": {"device_id": "spk", "type": "SMART_SPEAKER", "title": "Станция Мини"}, "capabilities": {"can_be_player": true}},
+                {"info": {"device_id": "off", "type": "WEB_DESKTOP", "title": "ПК"}, "is_offline": true, "capabilities": {"can_be_player": true}},
+                {"info": {"device_id": "shd", "type": "WEB", "title": "Тень"}, "is_shadow": true, "capabilities": {"can_be_player": true}},
+                {"info": {"device_id": "ctl", "type": "WEB", "title": "Пульт"}, "capabilities": {"can_be_player": false}},
+                {"info": {"device_id": "pc", "type": "WEB_DESKTOP", "app_name": "Chrome"}, "capabilities": {"can_be_player": true}}
+            ]
+        });
+        let list = super::parse_devices(&state, "me");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], super::Device { id: "spk".into(), title: "Станция Мини".into(), kind: "Умная колонка".into(), active: true });
+        assert_eq!(list[1], super::Device { id: "pc".into(), title: "Chrome".into(), kind: "Компьютер".into(), active: false });
+    }
+
+    #[test]
+    fn transfer_request_sets_active_device() {
+        let msg = super::transfer_request("me-ctl", 42, "spk");
+        assert_eq!(msg["update_active_device"]["device_id_optional"], "spk");
+        assert_eq!(msg["player_action_timestamp_ms"], 42);
     }
 
     /// Живой запрос с токеном из config.json: `cargo test ynison -- --ignored --nocapture`.

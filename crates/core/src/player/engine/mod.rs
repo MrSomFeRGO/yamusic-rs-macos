@@ -356,6 +356,18 @@ impl Engine {
                     self.lose_ynison();
                 }
             }
+            Msg::TransferOut => self.lose_ynison(),
+            Msg::Claimed { res, done } => {
+                match res {
+                    Ok(Some(r)) => {
+                        self.paused = false;
+                        self.apply_resume(r);
+                        self.ynison.remote_load = None;
+                    }
+                    _ => self.resume(),
+                }
+                done(Ok(()));
+            }
             Msg::Seek { seconds, track_generation, request } => {
                 if self.gen == track_generation && self.sh().seek_request == request {
                     self.cmd(Cmd::Seek(seconds));
@@ -551,6 +563,7 @@ impl Engine {
             }
             Cmd::Resume => self.resume(),
             Cmd::Leave(done) => self.leave(done),
+            Cmd::TransferDevice(target, done) => self.transfer_device(target, done),
             Cmd::PlayPause if self.paused => self.resume(),
             Cmd::PlayPause => {
                 self.pause();
