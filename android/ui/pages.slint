@@ -1837,7 +1837,7 @@ export component PageView inherits Rectangle {
                 }
                 reject
             }
-            TextInput {
+            query-input := TextInput {
                 text <=> Pages.query;
                 color: T.fg;
                 font-size: 17px;
@@ -1847,7 +1847,9 @@ export component PageView inherits Rectangle {
                 accepted => { Pages.search-submit(self.text); }
             }
         }
-        if Pages.query == "": Text {
+        // До пробела Android держит слово в preedit, не в text. Без этой проверки подсказка
+        // остаётся поверх набора.
+        if Pages.query == "" && query-input.preedit-text == "": Text {
             x: 50px;
             width: parent.width - 64px;
             height: parent.height;
