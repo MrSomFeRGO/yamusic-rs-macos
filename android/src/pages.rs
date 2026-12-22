@@ -320,7 +320,8 @@ thread_local! {
 
 /// Одного исполнителя открывает сразу, из нескольких даёт выбрать в шторке.
 pub fn open_artists(artists: &[api::Named]) {
-    match artists {
+    let artists: Vec<&api::Named> = artists.iter().filter(|a| !a.id.is_empty()).collect();
+    match artists.as_slice() {
         [] => {}
         [one] => open(&format!("artist:{}", one.id)),
         many => {
@@ -649,7 +650,7 @@ fn open_target(target: &str, title: &str) {
             Some((u, k)) => Key::Playlist(u.into(), k.into()),
             None => return,
         },
-        "artist" => Key::Artist(arg.into()),
+        "artist" if !arg.is_empty() => Key::Artist(arg.into()),
         "likes" => Key::Likes,
         "history" => Key::History,
         "playlists" => Key::Playlists,
@@ -883,7 +884,7 @@ fn action(b: usize, n: i32) {
                     });
                 }
             }
-            (5, Entity::Album(_)) if block.artists.len() > 1 => open_artists(&block.artists),
+            (5, Entity::Album(_)) if block.artists.iter().filter(|a| !a.id.is_empty()).count() > 1 => open_artists(&block.artists),
             (5, _) => {
                 if let Some(key) = block.more.clone() {
                     s.open(key);
@@ -1370,7 +1371,7 @@ fn fetch(api: &Api, uid: &str, key: &Key) -> Result<PageData, String> {
                 liked,
                 bg,
                 cards: vec![avatar],
-                more: a.artist_list.first().map(|ar| Key::Artist(ar.id.clone())),
+                more: a.artist_list.iter().find(|ar| !ar.id.is_empty()).map(|ar| Key::Artist(ar.id.clone())),
                 artists: a.artist_list.clone(),
                 ..Block::new(ALBUM_HEAD, &a.title)
             };

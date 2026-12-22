@@ -18,7 +18,9 @@ use super::{classic, playlist_cards, with_ctx, App, Ctx, Icons, MenuEntry, Page}
 fn menu_artists(t: &Track) -> Vec<&Named> {
     fn push<'a>(list: &'a [Named], out: &mut Vec<&'a Named>) {
         for a in list {
-            out.push(a);
+            if !a.id.is_empty() {
+                out.push(a);
+            }
             push(&a.decomposed, out);
         }
     }
@@ -267,7 +269,7 @@ impl Ctx {
         let link = format!("<a href=\"{url}\">{}</a>", l.title);
         let msg = match (&l.playlist, &l.album) {
             (Some(p), _) => owner_link(&link, &p.owner, &p.login),
-            (_, Some(a)) => match a.artist_list.first().filter(|n| !n.various) {
+            (_, Some(a)) => match a.artist_list.first().filter(|n| !n.various && !n.id.is_empty()) {
                 Some(n) => format!("{link} — <a href=\"https://music.yandex.ru/artist/{}\">{}</a>", n.id, n.name),
                 None => link,
             },
@@ -558,7 +560,7 @@ impl Ctx {
                     None => format!("track/{}", t.id),
                 };
                 let mut msg = format!("<a href=\"{}\">{}</a>", track_link(&t), t.title);
-                if let Some(a) = t.artist_list.first() {
+                if let Some(a) = t.artist_list.first().filter(|a| !a.id.is_empty()) {
                     msg += &format!(" — <a href=\"https://music.yandex.ru/artist/{}\">{}</a>", a.id, a.name);
                 }
                 sys::copy_text(&iframe_code(&frame, 614, 244, &msg));
@@ -571,7 +573,7 @@ impl Ctx {
                 }
             }
             "artist" => {
-                if let Some(a) = t.artist_list.first() {
+                if let Some(a) = menu_artists(&t).first() {
                     self.ui().global::<App>().set_fullscreen(false);
                     self.navigate(Page::Artist, Some(target::artist(&a.id)), true);
                 }
@@ -681,4 +683,24 @@ fn queue_toasts_match_the_original_dictionary() {
     assert_eq!(queue_toast("Плейлист", "Мне нравится", false), "Плейлист Мне нравится добавлен в конец очереди");
     assert_eq!(queue_toast("Глава", "Пролог", true), "Глава Пролог добавлена в начало очереди");
     assert_eq!(queue_toast("Выпуск", "№1", false), "Выпуск №1 добавлен в конец очереди");
+}
+
+#[cfg(test)]
+#[test]
+fn menu_artists_skips_empty_ids() {
+    let ugc = yamusic_core::api::parse_track(&serde_json::json!({
+        "id": "1",
+        "title": "UGC",
+        "artists": [{"name": "Local"}]
+    }))
+    .unwrap();
+    assert!(menu_artists(&ugc).is_empty());
+
+    let mixed = yamusic_core::api::parse_track(&serde_json::json!({
+        "id": "2",
+        "title": "Mix",
+        "artists": [{"name": "Local"}, {"id": 42, "name": "Real"}]
+    }))
+    .unwrap();
+    assert_eq!(menu_artists(&mixed).iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["42"]);
 }

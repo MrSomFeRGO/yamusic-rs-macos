@@ -579,7 +579,7 @@ pub(super) fn bind(app: &App) {
         with_ctx(|c| {
             let Some(data) = c.list() else { return };
             let Data::List(l) = &*data else { return };
-            let id = l.album.as_ref().and_then(|a| a.artist_list.get(i.max(0) as usize)).map(|a| a.id.clone());
+            let id = l.album.as_ref().and_then(|a| a.artist_list.get(i.max(0) as usize)).map(|a| a.id.clone()).filter(|id| !id.is_empty());
             if let Some(id) = id {
                 c.navigate(Page::Artist, Some(target::artist(&id)), true);
             }

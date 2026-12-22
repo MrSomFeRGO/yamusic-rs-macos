@@ -101,7 +101,11 @@ impl Ctx {
             best: t.best,
             available: true,
             artist_names: ModelRc::from(Rc::new(VecModel::from(
-                t.artist_list.iter().map(|a| SharedString::from(a.name.as_str())).collect::<Vec<_>>(),
+                if t.artist_list.iter().all(|a| a.id.is_empty()) {
+                    Vec::new()
+                } else {
+                    t.artist_list.iter().map(|a| SharedString::from(a.name.as_str())).collect::<Vec<_>>()
+                },
             ))),
             shift: 0,
             num: 0,

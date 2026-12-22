@@ -187,7 +187,11 @@ impl Ctx {
             self.st.borrow_mut().track_id = Some(t.id.clone());
             app.set_title(t.title.clone().into());
             app.set_artists(t.artists.clone().into());
-            let names: Vec<SharedString> = t.artist_list.iter().map(|a| SharedString::from(a.name.as_str())).collect();
+            let names: Vec<SharedString> = if t.artist_list.iter().all(|a| a.id.is_empty()) {
+                Vec::new()
+            } else {
+                t.artist_list.iter().map(|a| SharedString::from(a.name.as_str())).collect()
+            };
             app.set_artist_list(ModelRc::from(Rc::new(VecModel::from(names))));
             let longest = t.artists.split_whitespace().max_by_key(|w| w.chars().count()).unwrap_or("");
             app.set_artists_longest(longest.into());
@@ -631,7 +635,7 @@ pub(super) fn bind(app: &App, player: &Player) {
     });
     app.on_open_current_artist(|i| {
         with_ctx(|c| {
-            if let Some(a) = c.player.state().track.and_then(|t| t.artist_list.get(i.max(0) as usize).cloned()) {
+            if let Some(a) = c.player.state().track.and_then(|t| t.artist_list.get(i.max(0) as usize).cloned()).filter(|a| !a.id.is_empty()) {
                 c.ui().global::<App>().set_fullscreen(false);
                 c.navigate(Page::Artist, Some(target::artist(&a.id)), true);
             }
@@ -722,7 +726,7 @@ pub(super) fn bind(app: &App, player: &Player) {
     app.on_row_open_artist(|block, i, j| {
         with_ctx(|c| {
             let Some(t) = c.row_track(&block, i.max(0) as usize) else { return };
-            if let Some(a) = t.artist_list.get(j.max(0) as usize) {
+            if let Some(a) = t.artist_list.get(j.max(0) as usize).filter(|a| !a.id.is_empty()) {
                 c.navigate(Page::Artist, Some(target::artist(&a.id)), true);
             }
         })
