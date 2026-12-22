@@ -99,7 +99,7 @@ fn load_icon(png: &[u8]) -> Option<Icon> {
     let img = image::load_from_memory(png).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     let mut data = img.into_raw();
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px.rotate_right(1);
     }
     Some(Icon { width: w as i32, height: h as i32, data })
