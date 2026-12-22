@@ -331,6 +331,8 @@ pub struct Search {
     pub artists: Vec<Artist>,
     pub albums: Vec<Album>,
     pub playlists: Vec<Playlist>,
+    pub podcasts: Vec<Album>,
+    pub podcast_episodes: Vec<Track>,
 }
 
 /// Строка синхронного текста: с какой секунды и до какой (до метки следующей строки).

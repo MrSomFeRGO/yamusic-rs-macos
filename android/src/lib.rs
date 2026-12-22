@@ -441,7 +441,16 @@ fn tick_sleep(ui: &App, player: &Player, sleep: &Rc<RefCell<SleepTimer>>) {
         *t = SleepTimer::default();
     }
     now.set_timer_on(left > 0.0);
-    now.set_timer_left(now::time(left.ceil()).into());
+    now.set_timer_left(timer_text(left.ceil()).into());
+}
+
+fn timer_text(sec: f32) -> String {
+    let s = sec.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
 }
 
 /// Состояние плеера → свойства окна и сцена волны.

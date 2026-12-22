@@ -280,12 +280,7 @@ impl Api {
 
     pub fn search(&self, text: &str, kind: &str) -> Res<Search> {
         let v = self.get("/search", &[("text", text), ("type", kind), ("page", "0"), ("nocorrect", "false")])?;
-        Ok(Search {
-            tracks: results(&v, "tracks", parse_track),
-            artists: results(&v, "artists", parse_artist),
-            albums: results(&v, "albums", parse_album),
-            playlists: results(&v, "playlists", parse_playlist),
-        })
+        Ok(parse_search(&v))
     }
 
     /// Подсказки поиска: лучший результат и варианты запроса.
@@ -418,6 +413,17 @@ impl Api {
 }
 
 
+fn parse_search(v: &Value) -> Search {
+    Search {
+        tracks: results(v, "tracks", parse_track),
+        artists: results(v, "artists", parse_artist),
+        albums: results(v, "albums", parse_album),
+        playlists: results(v, "playlists", parse_playlist),
+        podcasts: results(v, "podcasts", parse_album),
+        podcast_episodes: results(v, "podcast_episodes", parse_track),
+    }
+}
+
 /// Карточка из списка поста: `{"playlist": …}`, `{"album": …}` или `{"artist": …}`.
 // Десктопному клиенту элементы приходят без обёртки `{"album": …}`, мобильному — с ней.
 fn promotion_card(kind: &str, item: &Value) -> Option<Card> {
@@ -451,5 +457,18 @@ mod tests {
         let flat = promotion_card("albums", &album).unwrap();
         let wrapped = promotion_card("albums", &serde_json::json!({"album": album})).unwrap();
         assert_eq!((flat.title.as_str(), wrapped.title.as_str()), ("HYPNOTIZE", "HYPNOTIZE"));
+    }
+
+    #[test]
+    fn search_parses_podcasts_and_episodes() {
+        let v = serde_json::json!({
+            "podcasts": {"results": [{"id": 10, "title": "Подкаст", "type": "podcast"}]},
+            "podcast_episodes": {"results": [{"id": 20, "title": "Выпуск", "type": "podcast-episode", "albums": [{"id": 10, "title": "Подкаст"}]}]},
+        });
+        let r = parse_search(&v);
+        assert_eq!(r.podcasts.len(), 1);
+        assert_eq!((r.podcasts[0].id.as_str(), r.podcasts[0].kind.as_str()), ("10", "podcast"));
+        assert_eq!(r.podcast_episodes.len(), 1);
+        assert_eq!((r.podcast_episodes[0].id.as_str(), r.podcast_episodes[0].album_title.as_str()), ("20", "Подкаст"));
     }
 }
