@@ -17,8 +17,9 @@ use crate::platform::sys;
 use crate::sprites::Sprite;
 
 use super::{keys, wheel, with_ctx, App, AppWindow, CTX, Icons};
+use super::modals::SUPPORT_CHAT;
 #[cfg(windows)]
-use super::{modals::SUPPORT_CHAT, Theme};
+use super::Theme;
 
 /// Масштаб как у оригинала: начиная с 1920 CSS-пикселей ширины корневой шрифт
 /// `0.75rem + 0.3vw`, и всё, что задано в rem, растёт вместе с ним.
@@ -260,6 +261,8 @@ pub(super) fn reveal(ui: &AppWindow) {
         return;
     }
     finish_reveal(ui.as_weak(), first, 0);
+    #[cfg(target_os = "linux")]
+    platform::tray::refresh();
 }
 
 
@@ -638,7 +641,7 @@ fn install_media(ui: &AppWindow, player: &Player) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn install_tray(ui: &AppWindow, player: &Player) {
     let weak = ui.as_weak();
     let p = player.clone();
@@ -650,10 +653,19 @@ fn install_tray(ui: &AppWindow, player: &Player) {
                 Event::Toggle => {
                     if !sys::is_shown(ui.window()) {
                         reveal(&ui);
-                    } else if sys::is_minimized(ui.window()) {
-                        sys::raise(ui.window());
                     } else {
-                        ui.window().set_minimized(true);
+                        #[cfg(windows)]
+                        if sys::is_minimized(ui.window()) {
+                            sys::raise(ui.window());
+                        } else {
+                            ui.window().set_minimized(true);
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            sys::hide(ui.window());
+                            sys::trim_memory();
+                            platform::tray::refresh();
+                        }
                     }
                 }
                 Event::Show => reveal(&ui),
@@ -671,7 +683,12 @@ fn install_tray(ui: &AppWindow, player: &Player) {
             let weak = ui.as_weak();
             let p = player.clone();
             move || {
-                let minimized = weak.upgrade().is_none_or(|ui| !sys::is_shown(ui.window()) || sys::is_minimized(ui.window()));
+                let minimized = weak.upgrade().is_none_or(|ui| {
+                    #[cfg(windows)]
+                    { !sys::is_shown(ui.window()) || sys::is_minimized(ui.window()) }
+                    #[cfg(not(windows))]
+                    { !sys::is_shown(ui.window()) }
+                });
                 let s = p.state();
                 platform::tray::MenuState {
                     minimized,
@@ -848,29 +865,29 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
             sys::minimize(ui.window());
         }
     });
-    // Как у оригинала на Windows: пока играет трек, окно прячется в трей, иначе приложение закрывается.
-    // На Linux трея пока нет, там закрытие всегда выход.
-    #[cfg(windows)]
+    // Пока играет трек и трей доступен, окно прячется в трей, иначе приложение закрывается.
     {
         let weak = ui.as_weak();
         let p = player.clone();
         app.on_close(move || {
-            if p.state().playing {
+            if p.state().playing && platform::tray_active() {
                 if let Some(ui) = weak.upgrade() {
                     if sys::created(ui.window()) {
                         sys::hide(ui.window());
                         sys::trim_memory();
+                        #[cfg(target_os = "linux")]
+                        platform::tray::refresh();
                         return;
                     }
                 }
             }
             quit();
         });
+        #[cfg(any(windows, target_os = "linux"))]
         install_tray(ui, player);
     }
     #[cfg(not(windows))]
     {
-        app.on_close(quit);
         let weak = ui.as_weak();
         sys::on_wake(move || {
             let _ = weak.upgrade_in_event_loop(|ui| reveal(&ui));
@@ -966,7 +983,11 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
     });
 
     let tick = Timer::default();
-    tick.start(TimerMode::Repeated, Duration::from_millis(250), || with_ctx(|c| c.sync_player()));
+    tick.start(TimerMode::Repeated, Duration::from_millis(250), || {
+        with_ctx(|c| c.sync_player());
+        #[cfg(target_os = "linux")]
+        platform::tray::refresh();
+    });
     // Строки текста переключаются точнее, чем раз в 250 мс.
     let lyric_tick = Timer::default();
     lyric_tick.start(TimerMode::Repeated, Duration::from_millis(50), || {
