@@ -204,6 +204,7 @@ pub(super) struct State {
     pub net: Option<Net>,
     /// Пока пользователь ничего не включил, плеер показывается пустым — как в официальном приложении.
     pub started: bool,
+    pub plus_warned: bool,
     pub track_id: Option<String>,
     pub toast_timer: Option<Timer>,
     /// Включённые серверные эксперименты оригинала (`WebNext…` с группой `on`).
@@ -229,6 +230,7 @@ impl State {
             uid: String::new(),
             net: None,
             started: false,
+            plus_warned: false,
             track_id: None,
             toast_timer: None,
             experiments: HashSet::new(),

@@ -752,7 +752,10 @@ fn menu_action(n: i32) {
         }
         7 => open_artists(&t.artist_list),
         8 => player.send(Cmd::DislikeTrack(t, None)),
-        9 => crate::download::start(api, std::path::Path::new(""), Naming::Plain, vec![t]),
+        9 => {
+            crate::download::start(api, std::path::Path::new(""), Naming::Plain, vec![t]);
+            crate::warn_no_plus(&player.state());
+        }
         10 => about(&t),
         _ => {}
     }
@@ -952,6 +955,7 @@ fn action(b: usize, n: i32) {
                 let artist = matches!(d.entity, Entity::Album(_)).then(|| d.head.first().map(|h| h.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default());
                 let (folder, naming) = list_dir(artist.as_deref(), &d.title);
                 crate::download::start(s.api.clone(), &folder, naming, tracks);
+                crate::warn_no_plus(&s.player.state());
             }
             (3, Entity::Album(id)) => sys::share(&format!("https://music.yandex.ru/album/{id}")),
             (3, Entity::Playlist(u, k)) => sys::share(&format!("https://music.yandex.ru/users/{u}/playlists/{k}")),

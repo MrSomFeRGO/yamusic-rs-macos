@@ -18,6 +18,7 @@ use covers::Images;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use yamusic_core::api::{self, auth, Api, Track};
@@ -28,6 +29,14 @@ use yamusic_core::player::{After, Cmd, ListKind, Player, Repeat, Source, Status}
 slint::include_modules!();
 
 static UI: std::sync::OnceLock<slint::Weak<App>> = std::sync::OnceLock::new();
+static PLUS_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Предупредить один раз за сессию, если нет подписки Яндекс Плюс.
+pub(crate) fn warn_no_plus(s: &yamusic_core::player::Shared) {
+    if s.status == Status::Ready && !s.has_plus && !PLUS_WARNED.swap(true, Ordering::Relaxed) {
+        toast("Нет активной подписки Яндекс Плюс — сервер отдаёт рекламу вместо треков");
+    }
+}
 
 /// Короткое сообщение над мини-плеером, с любого потока.
 pub fn toast(text: impl Into<String>) {
@@ -223,8 +232,10 @@ fn logged_in(ui: &App, token: &str, player: &Player) {
     let p = player.clone();
     let a = api.clone();
     ui.global::<Now>().on_download(move || {
-        if let Some(t) = p.state().track {
+        let s = p.state();
+        if let Some(t) = s.track.clone() {
             download::start(a.clone(), std::path::Path::new(""), yamusic_core::data::save::Naming::Plain, vec![t]);
+            warn_no_plus(&s);
         }
     });
     profile::start(ui, api);
@@ -232,6 +243,7 @@ fn logged_in(ui: &App, token: &str, player: &Player) {
 }
 
 fn logout(ui: &App, player: &Player) {
+    PLUS_WARNED.store(false, Ordering::Relaxed);
     player.send(Cmd::Logout);
     let mut c = Config::load();
     if let Some(token) = c.token.clone() {
@@ -444,6 +456,7 @@ fn sync(ui: &App, player: &Player, wave: &Rc<RefCell<Option<wave_gl::Wave>>>, qu
     now.set_loading(s.loading);
     if s.playing {
         ui.set_started(true);
+        warn_no_plus(&s);
     }
     now.set_liked(s.track.as_ref().is_some_and(|t| player.is_liked(&t.id)));
     now.set_progress(if s.duration > 0.0 { s.position / s.duration } else { 0.0 });

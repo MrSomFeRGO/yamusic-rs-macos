@@ -146,6 +146,7 @@ impl Ctx {
             st.cfg.save();
             st.net = None;
             st.started = false;
+            st.plus_warned = false;
             st.uid.clear();
             st.collection.pins.clear();
             st.collection.liked_playlists.clear();
@@ -400,6 +401,7 @@ impl Ctx {
         let dir = music_dir(&self.st.borrow().cfg);
         let flac = self.st.borrow().cfg.download_flac;
         self.toast(format!("Скачиваем «{}»", t.title));
+        self.warn_no_plus();
         std::thread::spawn(move || {
             let vendor = concat!("yamusic-rs ", env!("CARGO_PKG_VERSION"));
             match save_track(&api, &dir, &t, Naming::Plain, flac, vendor, &AtomicBool::new(false)) {
@@ -431,6 +433,7 @@ impl Ctx {
         let Some(list_key) = self.st.borrow().list.key.clone() else { return };
         self.st.borrow_mut().list.download = Some(ListDownload { list_key: ListDownload::key(&net.uid, &list_key), uid: net.uid.clone(), stop: stop.clone() });
         self.toast(format!("Скачиваем {}", tracks_word(tracks.len() as u64)));
+        self.warn_no_plus();
         let api = net.api.clone();
         let dir = music_dir(&self.st.borrow().cfg).join(folder);
         let flac = self.st.borrow().cfg.download_flac;

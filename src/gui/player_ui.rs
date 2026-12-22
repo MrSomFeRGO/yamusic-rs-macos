@@ -346,12 +346,22 @@ impl Ctx {
         self.update_chart_current();
     }
 
+    /// Предупредить один раз за сессию, если нет подписки Яндекс Плюс.
+    pub(super) fn warn_no_plus(self: &Rc<Self>) {
+        let s = self.player.state();
+        if s.status == Status::Ready && !s.has_plus && !self.st.borrow().plus_warned {
+            self.st.borrow_mut().plus_warned = true;
+            self.toast("Нет активной подписки Яндекс Плюс — сервер отдаёт рекламу вместо треков");
+        }
+    }
+
     /// Пользователь что-то включил: показать плеер и снять с паузы.
     pub(super) fn start(self: &Rc<Self>) {
         self.st.borrow_mut().started = true;
         self.player.send(Cmd::Resume);
         self.st.borrow_mut().track_id = None;
         self.sync_player();
+        self.warn_no_plus();
     }
 
     pub(super) fn play_tracks(self: &Rc<Self>, tracks: Vec<Track>, start: usize, kind: ListKind, id: &str, title: &str) {
@@ -363,6 +373,9 @@ impl Ctx {
         if playing.track.as_ref().map(|t| t.id.as_str()) == tracks.get(start).map(|t| t.id.as_str())
             && (kind != ListKind::Playlist || same_playlist) {
             self.player.send(Cmd::PlayPause);
+            if playing.paused {
+                self.warn_no_plus();
+            }
             return;
         }
         self.player.send(Cmd::PlayList {
@@ -549,7 +562,11 @@ pub(super) fn bind(app: &App, player: &Player) {
     app.on_play_pause(move || {
         let started = CTX.with(|c| c.borrow().as_ref().map(|c| c.st.borrow().started)).unwrap_or(true);
         if started {
+            let paused = p.state().paused;
             p.send(Cmd::PlayPause);
+            if paused {
+                with_ctx(|c| c.warn_no_plus());
+            }
         } else {
             with_ctx(|c| c.start());
         }
