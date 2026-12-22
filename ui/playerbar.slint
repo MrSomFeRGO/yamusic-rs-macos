@@ -36,8 +36,6 @@ export component PlayerBar inherits Rectangle {
     property <bool> show-progress: on && (bar-ta.has-hover || seek-ta.has-hover || dragging);
     property <float> rail-alpha: show-progress ? 1 : 0;
     animate rail-alpha { duration: App.motion && !dragging ? Theme.duration-transition : 0ms; easing: ease; }
-    property <float> tip-alpha: on && (seek-ta.has-hover || dragging) ? 1 : 0;
-    animate tip-alpha { duration: App.motion && !dragging ? Theme.duration-transition : 0ms; easing: ease; }
     property <float> hover-progress: max(0, min(1, seek-ta.mouse-x / root.width));
 
     inner := Rectangle {
@@ -247,9 +245,9 @@ export component PlayerBar inherits Rectangle {
         border-radius: self.width / 2;
         background: Theme.controls-color-primary-default-enabled;
     }
-    if tip-alpha > 0: Rectangle {
-        opacity: root.tip-alpha;
-        property <float> at: dragging ? shown : hover-progress;
+    if rail-alpha > 0: Rectangle {
+        opacity: root.rail-alpha;
+        property <float> at: root.shown;
         x: max(0px, min(root.width - self.width, root.width * at - self.width / 2));
         y: -32px;
         width: time.preferred-width + 16px;
