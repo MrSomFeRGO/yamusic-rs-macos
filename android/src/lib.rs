@@ -341,6 +341,7 @@ fn bind_player(ui: &App, player: &Player, sleep: &Rc<RefCell<SleepTimer>>) {
         let (Some(t), Some((uid, list)), Some(api)) = (p.state().track, now::playlist(i as usize), now::api()) else { return };
         std::thread::spawn(move || match api.add_to_playlist(&uid, &list.kind, &[t]) {
             Ok(()) => {
+                toast(format!("Добавлено в «{}»", list.title));
                 let _ = slint::invoke_from_event_loop(now::reload_playlists);
             }
             Err(e) => log(format!("добавить в плейлист: {e}")),
@@ -372,7 +373,6 @@ fn bind_player(ui: &App, player: &Player, sleep: &Rc<RefCell<SleepTimer>>) {
             ListKind::Tracks => {}
         }
     });
-    now.on_open_playlists(|| pages::open("playlists"));
     let p = player.clone();
     now.on_back_to_wave(move || {
         p.send(Cmd::Wave(Source::Wave));

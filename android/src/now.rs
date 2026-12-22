@@ -347,9 +347,8 @@ impl State {
         self.similar = list;
     }
 
-    fn set_playlists(&mut self, mut list: Vec<Playlist>) {
+    fn set_playlists(&mut self, list: Vec<Playlist>) {
         let Some(ui) = self.ui.upgrade() else { return };
-        list.truncate(3);
         let rows: Vec<Row> = list
             .iter()
             .map(|p| Row { title: p.title.clone().into(), subtitle: tracks_word(p.track_count).into(), cover: Image::default(), explicit: false })

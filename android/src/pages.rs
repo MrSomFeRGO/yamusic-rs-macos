@@ -307,6 +307,18 @@ pub fn start(ui: &App, api: Arc<Api>, player: Player) {
         }
     });
     p.on_pick(|i| pick(i as usize));
+    p.on_pick_current(|| {
+        with(|s| {
+            let Some(t) = s.player.state().track else { return };
+            s.menu_track = Some(t);
+            if now::playlist(0).is_none() {
+                now::reload_playlists();
+            }
+            if let Some(ui) = s.ui.upgrade() {
+                ui.global::<Pages>().set_pick_open(true);
+            }
+        });
+    });
     p.on_pick_artist(|i| {
         if let Some(id) = ARTIST_IDS.with(|ids| ids.borrow().get(i as usize).cloned()) {
             open(&format!("artist:{id}"));
@@ -796,6 +808,7 @@ fn pick(i: usize) {
     let Some((uid, list)) = now::playlist(i) else { return };
     std::thread::spawn(move || match api.add_to_playlist(&uid, &list.kind, &[t]) {
         Ok(()) => {
+            crate::toast(format!("Добавлено в «{}»", list.title));
             let _ = slint::invoke_from_event_loop(now::reload_playlists);
         }
         Err(e) => log(format!("добавить в плейлист: {e}")),

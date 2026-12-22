@@ -243,7 +243,7 @@ export component TrackSheet inherits Sheet {
 /// Выбор плейлиста для трека из меню.
 export component PickSheet inherits Sheet {
     open <=> Pages.pick-open;
-    panel-height: min(root.height * 0.7, 88px + Now.playlists.length * 72px);
+    panel-height: 100px + max(1, Now.playlists.length) * 72px;
     Text {
         x: 16px;
         y: 30px;
@@ -252,44 +252,46 @@ export component PickSheet inherits Sheet {
         font-size: 22px;
         font-weight: 700;
     }
-    Flickable {
-        y: 76px;
-        height: root.panel-height - 76px;
-        content-height: Now.playlists.length * 72px;
-        for row[i] in Now.playlists: Rectangle {
-            y: i * 72px;
-            height: 72px;
-            Cover {
-                x: 16px;
-                y: 8px;
-                width: 56px;
-                height: 56px;
-                source: row.cover;
-            }
-            Text {
-                x: 84px;
-                y: 16px;
-                width: parent.width - 100px;
-                text: row.title;
-                color: T.fg;
-                font-size: 17px;
-                font-weight: 500;
-                overflow: elide;
-            }
-            Text {
-                x: 84px;
-                y: 40px;
-                width: parent.width - 100px;
-                text: row.subtitle;
-                color: T.fg.with-alpha(0.55);
-                font-size: 14px;
-                overflow: elide;
-            }
-            TouchArea {
-                clicked => {
-                    root.open = false;
-                    Pages.pick(i);
-                }
+    if Now.playlists.length == 0: Text {
+        x: 16px;
+        y: 84px;
+        text: "Нет плейлистов";
+        color: T.fg.with-alpha(0.55);
+        font-size: 16px;
+    }
+    for row[i] in Now.playlists: Rectangle {
+        y: 76px + i * 72px;
+        height: 72px;
+        Cover {
+            x: 16px;
+            y: 8px;
+            width: 56px;
+            height: 56px;
+            source: row.cover;
+        }
+        Text {
+            x: 84px;
+            y: 16px;
+            width: parent.width - 100px;
+            text: row.title;
+            color: T.fg;
+            font-size: 17px;
+            font-weight: 500;
+            overflow: elide;
+        }
+        Text {
+            x: 84px;
+            y: 40px;
+            width: parent.width - 100px;
+            text: row.subtitle;
+            color: T.fg.with-alpha(0.55);
+            font-size: 14px;
+            overflow: elide;
+        }
+        TouchArea {
+            clicked => {
+                root.open = false;
+                Pages.pick(i);
             }
         }
     }
@@ -393,7 +395,6 @@ export component ArtistsSheet inherits Sheet {
 
 export component MenuSheet inherits Sheet {
     callback lyrics();
-    callback playlists();
     panel-height: 764px;
 
     Cover {
@@ -534,7 +535,7 @@ export component MenuSheet inherits Sheet {
         text: "Добавить в плейлист";
         clicked => {
             root.open = false;
-            root.playlists();
+            Pages.pick-current();
         }
     }
     if Now.has-lyrics: MenuItem {

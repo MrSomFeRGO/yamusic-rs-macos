@@ -714,6 +714,7 @@ export component App inherits EdgeSwipeGuard {
             dragging: player-swipe.swiping;
             drag: player-swipe.swiping ? max(0px, player-swipe.current-position.y - player-swipe.pressed-position.y) : 0px;
             open-menu => { menu.open = true; }
+            open-pick => { Pages.pick-current(); }
             open-timer => { timer.open = true; }
             open-quality => { quality.open = true; }
         }
@@ -725,7 +726,6 @@ export component App inherits EdgeSwipeGuard {
             Now.lyrics-mode = true;
             player.lyrics-full = true;
         }
-        playlists => { player.show-playlists(); }
     }
     TrackSheet {
         width: root.width;
