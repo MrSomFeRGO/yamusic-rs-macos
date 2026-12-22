@@ -80,6 +80,7 @@ slint-build = "1.19"
 [patch.crates-io]
 i-slint-core = { path = "vendor/i-slint-core" }
 i-slint-compiler = { path = "vendor/i-slint-compiler" }
+i-slint-renderer-skia = { path = "vendor/i-slint-renderer-skia" }
 
 [profile.release]
 opt-level = 3
