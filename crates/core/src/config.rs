@@ -227,9 +227,13 @@ impl Config {
         let mut c = match std::fs::read_to_string(&path) {
             Ok(s) => Self::parse(&s).unwrap_or_else(|| {
                 // Испорченный файл не затираем молча: копия остаётся рядом.
-                let _ = std::fs::copy(&path, dir().join("config.json.bad"));
+                let backup = write_private(&path.with_extension("json.bad"), s.as_bytes());
                 let (c, bad) = Self::parse_by_field(&s);
-                log(format!("config.json не читается целиком, сброшены: {}; копия в config.json.bad", bad.join(", ")));
+                let copy = match backup {
+                    Ok(()) => "копия в config.json.bad".to_owned(),
+                    Err(e) => format!("не удалось сохранить копию: {e}"),
+                };
+                log(format!("config.json не читается целиком, сброшены: {}; {copy}", bad.join(", ")));
                 c
             }),
             Err(_) => Config::default(),
@@ -290,10 +294,7 @@ impl Config {
         disk.token_plain = if disk.token_sealed.is_none() { self.token.clone() } else { None };
         if let Ok(s) = serde_json::to_string_pretty(&disk) {
             let path = dir().join("config.json");
-            let tmp = dir().join("config.json.tmp");
-            if write_private(&tmp, s.as_bytes()).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = write_private(&path, s.as_bytes());
         }
     }
 
@@ -311,20 +312,32 @@ impl Config {
     }
 }
 
-/// На Linux без связки ключей токен лежит открытым текстом, поэтому файл сразу создаётся
-/// только для владельца, а не получает права после записи.
-fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+/// Заменяем файл целиком. Чужие временные файлы и ссылки не открываем и не удаляем.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
     let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
-        // Права задаются только новому файлу, у оставшегося старого .tmp они бы не поменялись.
-        let _ = std::fs::remove_file(path);
     }
-    o.open(path)?.write_all(data)
+    let (tmp, mut file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{id}", std::process::id()));
+        match o.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(data);
+    drop(file);
+    result.and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(tmp);
+    })
 }
 
 /// Ошибка вместе с причинами. reqwest сам пишет только «error sending request», а что
@@ -383,4 +396,31 @@ fn bad_value_resets_only_itself() {
     assert_eq!(c.crossfade_secs, 6);
     assert_eq!(c.volume, Config::default().volume);
     assert_eq!(c.eq_gains, Config::default().eq_gains);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn private_files_replace_links_and_leave_unrelated_files_alone() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("yamusic-private-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let other = dir.join("other");
+    std::fs::write(&other, "original").unwrap();
+    let stale = dir.join("config.json.tmp");
+    symlink(&other, &stale).unwrap();
+    for name in ["config.json", "config.json.bad"] {
+        let path = dir.join(name);
+        symlink(&other, &path).unwrap();
+        write_private(&path, b"private").unwrap();
+        assert!(path.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), b"private");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(std::fs::read_link(stale).unwrap(), other);
+    assert_eq!(std::fs::read(other).unwrap(), b"original");
+    let occupied = dir.join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    assert!(write_private(&occupied, b"fail").is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+    std::fs::remove_dir_all(dir).unwrap();
 }
