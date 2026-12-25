@@ -136,9 +136,13 @@ impl Engine {
                 self.seek_to(pos);
             }
         }
-        let remote = self.ynison.remote_load.take() == Some(self.gen);
-        if !remote || self.ynison.session.is_none() {
-            self.publish_start();
+        match self.ynison.remote_load.take() {
+            Some((gen, changed)) if gen == self.gen && self.ynison.session.is_some() => {
+                if changed {
+                    self.publish_status();
+                }
+            }
+            _ => self.publish_start(),
         }
         self.prefetch_next();
     }
