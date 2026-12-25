@@ -47,8 +47,7 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(not(target_os = "macos"))]
     platform::update::cleanup();
     platform::sys::refresh_autostart();
-    // Без трея на Linux спрятанное окно было бы не вернуть.
-    let start_hidden = cfg!(any(windows, target_os = "macos")) && std::env::args().any(|a| a == "--tray");
+    let start_hidden = std::env::args().any(|a| a == "--tray");
     gui::run(start_hidden)
 }
 

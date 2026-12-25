@@ -79,9 +79,27 @@ fn music_position(pos: Duration, silent_frames: u64, rate: u32) -> f32 {
     (pos.as_secs_f64() - silent_frames as f64 / f64::from(rate)).max(0.0) as f32
 }
 
+// После естественного конца clear() оставляет в rodio позицию предыдущего трека
+// до первого чтения нового источника. У нового Sink свой счётчик на том же выходе.
+pub(super) fn prepare_sink(sink: &mut Sink, create: impl FnOnce() -> Sink) {
+    sink.clear();
+    if !sink.get_pos().is_zero() {
+        *sink = create();
+        sink.pause();
+    }
+}
+
 impl Engine {
     pub(super) fn sink(&self) -> Option<&Sink> {
         self.audio.as_ref().map(|(_, s)| s)
+    }
+
+    pub(super) fn track_sink(&mut self) -> Option<&Sink> {
+        let gain = self.gain();
+        let (out, sink) = self.audio.as_mut()?;
+        prepare_sink(sink, || out.sink());
+        sink.set_volume(gain);
+        Some(sink)
     }
 
     pub(super) fn ensure_audio(&mut self) -> bool {
@@ -125,6 +143,7 @@ impl Engine {
         let ahead = Ahead::new(eq, rate);
         self.playback = ahead.playback.clone();
         self.last_pos = 0.0;
+        self.seek_target = None;
         Fade::new(ahead, fade_in, self.fade_out.clone())
     }
 
@@ -159,9 +178,12 @@ impl Engine {
 
     pub(super) fn pos(&self) -> f32 {
         let Some((out, sink)) = &self.audio else { return self.held_pos.unwrap_or(0.0) };
-        // rodio уже показывает цель перемотки, пока декодер ещё ждёт данные.
+        // Пока декодер ждёт данные, возвращаем сохранённую цель перемотки.
         if self.playback.seeking() {
-            return self.last_pos;
+            if self.playback.failed() {
+                return self.last_pos;
+            }
+            return self.seek_target.unwrap_or(f64::from(self.last_pos)) as f32;
         }
         music_position(sink.get_pos(), self.playback.silence.load(Ordering::Relaxed), out.sample_rate())
     }
@@ -214,6 +236,7 @@ impl Engine {
     pub(super) fn reopen_output(&mut self, pos: f32, available: bool) {
         self.audio = None;
         self.fading = None;
+        self.seek_target = None;
         #[cfg(windows)]
         {
             self.out_name = None;
@@ -225,6 +248,7 @@ impl Engine {
             self.held_pos = Some(pos);
             if !self.paused {
                 self.paused = true;
+                self.publish_status();
                 if let Some(l) = &mut self.wave.listen {
                     l.stop();
                     l.pause = true;
@@ -235,13 +259,17 @@ impl Engine {
     }
 
     pub(super) fn restore_at(&mut self, pos: f32) -> bool {
+        self.seek_target = None;
         let Some(buf) = self.current_buf.clone() else { return false };
+        let Ok(src) = Decoded::open(buf.reader()) else { return false };
         if !self.ensure_audio() {
             return false;
         }
-        let Ok(src) = Decoded::open(buf.reader()) else { return false };
+        let last_pos = self.last_pos;
         let src = self.source(src, Duration::ZERO);
-        self.last_pos = pos;
+        if pos > 0.0 {
+            self.last_pos = last_pos;
+        }
         let (vol, paused) = (self.gain(), self.paused);
         let Some(sink) = self.sink() else { return false };
         sink.pause();
@@ -257,6 +285,9 @@ impl Engine {
         if !paused {
             sink.play();
         }
+        if pos > 0.0 {
+            self.seek_target = Some(f64::from(pos));
+        }
         self.held_pos = None;
         true
     }
@@ -268,6 +299,24 @@ impl Engine {
         self.fading = None;
         self.loaded = false;
         self.held_pos = None;
+        self.seek_target = None;
+    }
+
+    /// Закрыть звуковую карту. Пока поток cpal жив, колбэк пишет нули: на чистом ALSA
+    /// устройство занято монопольно, в PipeWire граф остаётся на частоте этого выхода.
+    /// Позицию играющего трека запоминаем, чтобы продолжение открыло карту заново.
+    pub(super) fn release_output(&mut self) {
+        if self.loaded && self.audio.is_some() {
+            let seeking = self.playback.seeking();
+            let pos = self.pos();
+            self.held_pos = Some(pos);
+            if !seeking {
+                self.last_pos = pos;
+            }
+        }
+        self.seek_target = None;
+        self.audio = None;
+        self.fading = None;
     }
 }
 

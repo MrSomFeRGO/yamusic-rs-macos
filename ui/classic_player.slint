@@ -187,6 +187,7 @@ component MenuItem inherits Rectangle {
     in property <bool> has-icon: true;
     in property <bool> submenu;
     in property <bool> checked;
+    in property <bool> toggle;
     in property <bool> active;
     callback hovered;
     callback clicked;
@@ -199,7 +200,7 @@ component MenuItem inherits Rectangle {
     }
     ClassicLabel {
         x: root.has-icon ? 40px : 12px;
-        width: parent.width - self.x - (root.submenu ? 48px : root.checked ? 32px : 12px);
+        width: parent.width - self.x - (root.toggle ? 60px : root.submenu ? 48px : root.checked ? 32px : 12px);
         text: root.text;
         overflow: elide;
         vertical-alignment: center;
@@ -207,11 +208,27 @@ component MenuItem inherits Rectangle {
         font-size: 14px;
         color: Classic.fg;
     }
-    if root.submenu || root.checked: Icon {
+    if !root.toggle && (root.submenu || root.checked): Icon {
         x: parent.width - 24px;
         size: 12px;
         source: root.checked ? CIcons.check : CIcons.right;
         colorize: Classic.fg;
+    }
+    if root.toggle: Rectangle {
+        x: parent.width - 52px;
+        width: 40px;
+        height: 20px;
+        border-radius: 10px;
+        border-width: root.checked ? 0px : 1px;
+        border-color: Classic.fg.with-alpha(0.8);
+        background: root.checked ? Classic.indicator : transparent;
+        Rectangle {
+            x: root.checked ? 25px : 5px;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: root.checked ? #ffffff : Classic.fg.with-alpha(0.8);
+        }
     }
     ta := TouchArea {
         changed has-hover => { if self.has-hover { root.hovered(); } }
@@ -264,7 +281,7 @@ export component ClassicMenu inherits Rectangle {
         width: self.preferred-width;
         for m in App.menu-items: HorizontalLayout {
             padding-left: m.icon.width > 0 ? 40px : 12px;
-            padding-right: m.submenu ? 48px : m.checked ? 32px : 12px;
+            padding-right: m.toggle ? 60px : m.submenu ? 48px : m.checked ? 32px : 12px;
             ClassicLabel {
                 text: m.text;
                 font-family: Classic.font;
@@ -289,12 +306,21 @@ export component ClassicMenu inherits Rectangle {
                 has-icon: m.icon.width > 0;
                 submenu: m.submenu;
                 checked: m.checked;
+                toggle: m.toggle;
                 active: App.submenu-open == i;
                 hovered => {
                     App.submenu-open = m.submenu ? i : -1;
                     root.sub-y = item.y;
                 }
-                clicked => { if !m.submenu { root.pick(m.id); } }
+                clicked => {
+                    if !m.submenu {
+                        if m.toggle {
+                            App.menu-action(m.id);
+                        } else {
+                            root.pick(m.id);
+                        }
+                    }
+                }
             }
         }
     }

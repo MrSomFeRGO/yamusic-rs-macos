@@ -1,6 +1,6 @@
 // Общее для страниц классического интерфейса: размеры, цвета и кнопки из разметки 4.54.
 
-import { Icon, Label } from "widgets.slint";
+import { Icon, Icons, Label } from "widgets.slint";
 import { App } from "state.slint";
 import { Classic } from "classic_state.slint";
 
@@ -78,6 +78,7 @@ export global CIcons {
             : id == "lyrics" ? lyrics
             : id == "share" || id == "list-share" || id == "artist-share" || id == "chart-share" ? share
             : id == "dislike" || id == "artist-dislike" ? dislike
+            : id == "list-private" ? Icons.m-private
             : id == "list-rename" || id == "list-describe" || id == "list-cover" ? edit
             : id == "list-next" ? next-up
             : id == "list-last" ? last : pin;

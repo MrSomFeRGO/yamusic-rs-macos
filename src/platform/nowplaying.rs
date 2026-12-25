@@ -33,11 +33,7 @@ define_class!(
         fn handle_event(&self, event: &MPRemoteCommandEvent) {
             let Some(_mtm) = MainThreadMarker::new() else { return };
             let event = unsafe {
-                if let Some(event) = event.downcast_ref::<MPChangePlaybackPositionCommandEvent>() {
-                    let position = event.positionTime() as f32;
-                    if !position.is_finite() { return }
-                    MediaEvent::Seek(position)
-                } else if let Some(event) = event.downcast_ref::<MPChangeRepeatModeCommandEvent>() {
+                if let Some(event) = event.downcast_ref::<MPChangeRepeatModeCommandEvent>() {
                     MediaEvent::Repeat(match event.repeatType() {
                         MPRepeatType::One => Repeat::One,
                         MPRepeatType::All => Repeat::All,
@@ -93,9 +89,13 @@ pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Syn
         .map(|(command, event)| {
             let on_event = on_event.clone();
             let target = target.clone();
+            let player = player.clone();
             let handler = RcBlock::new(move |arg: NonNull<MPRemoteCommandEvent>| {
                 if let Some(event) = event {
                     on_event(event);
+                } else if let Some(event) = arg.as_ref().downcast_ref::<MPChangePlaybackPositionCommandEvent>() {
+                    // Связываем перемотку с текущим треком до перехода в главный поток.
+                    player.seek(event.positionTime() as f32);
                 } else {
                     // Foundation удерживает событие до вызова селектора в главном потоке.
                     target.performSelectorOnMainThread_withObject_waitUntilDone(

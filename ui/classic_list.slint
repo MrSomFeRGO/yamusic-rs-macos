@@ -27,7 +27,10 @@ export component ClassicList inherits Rectangle {
     property <bool> plain: (Classic.tracks-page && App.list-kind == "likes") || App.list-kind == "plain" || App.list-kind == "dislikes" || App.list-kind == "artist";
     property <bool> album: App.list-kind == "album";
     property <bool> likes: App.list-kind == "likes";
+    property <string> download-pct: App.list-download-pct + "%";
+    property <string> download-label: T.t("Отмена") + " · " + download-pct;
     property <length> content-w: min(1280px, self.width - 64px);
+    property <bool> compact-actions: content-w - 238px < 510px;
     // Справа у оригинала полоса прокрутки, содержимое по центру вместе с ней.
     property <length> left: round((self.width - content-w) / 2 / 1px) * 1px;
     property <length> row-h: album ? 45.6px : 60px;
@@ -233,14 +236,16 @@ export component ClassicList inherits Rectangle {
                         over: true;
                         icon: App.list-liked ? CIcons.liked : CIcons.like;
                         icon-ink: App.list-liked ? Classic.liked : self.ink;
-                        text: T.t("Нравится");
+                        text: root.compact-actions ? "" : T.t("Нравится");
                         clicked => { App.list-like(); }
                     }
                     HeaderButton {
                         over: true;
                         least: 105px;
-                        icon: CIcons.download;
-                        text: T.t("Скачать");
+                        icon: App.list-downloading ? CIcons.close : CIcons.download;
+                        text: App.list-downloading
+                            ? (root.compact-actions ? root.download-pct : root.download-label)
+                            : (root.compact-actions ? "" : T.t("Скачать"));
                         clicked => { App.list-download(); }
                     }
                     menu := HeaderButton {
@@ -304,8 +309,8 @@ export component ClassicList inherits Rectangle {
                 }
                 HeaderButton {
                     over: true;
-                    icon: CIcons.download;
-                    text: root.content-w > 900px ? T.t("Скачать") : "";
+                    icon: App.list-downloading ? CIcons.close : CIcons.download;
+                    text: App.list-downloading ? root.download-label : root.content-w > 900px ? T.t("Скачать") : "";
                     clicked => { App.list-download(); }
                 }
                 small-menu := HeaderButton {

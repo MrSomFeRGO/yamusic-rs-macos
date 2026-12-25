@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use yamusic_core::api::{target, Api, Track};
+use yamusic_core::api::{target, Api, SearchHistoryEntry, Track};
 use yamusic_core::config::log;
 use yamusic_core::data::net_store::{Data, Net};
 use yamusic_core::fmt::mmss;
@@ -190,7 +190,11 @@ impl Ctx {
             self.st.borrow_mut().track_id = Some(t.id.clone());
             app.set_title(t.title.clone().into());
             app.set_artists(t.artists.clone().into());
-            let names: Vec<SharedString> = t.artist_list.iter().map(|a| SharedString::from(a.name.as_str())).collect();
+            let names: Vec<SharedString> = if t.artist_list.iter().all(|a| a.id.is_empty()) {
+                Vec::new()
+            } else {
+                t.artist_list.iter().map(|a| SharedString::from(a.name.as_str())).collect()
+            };
             app.set_artist_list(ModelRc::from(Rc::new(VecModel::from(names))));
             let longest = t.artists.split_whitespace().max_by_key(|w| w.chars().count()).unwrap_or("");
             app.set_artists_longest(longest.into());
@@ -272,7 +276,9 @@ impl Ctx {
             let liked_playlists = api.liked_playlist_keys(&uid);
             let liked_waves = api.liked_waves();
             let experiments = api.experiments_on();
-            let less_ai = api.account_settings().ok().and_then(|v| v.get("aiContentReductionEnabled").and_then(|b| b.as_bool()));
+            let settings = api.account_settings().ok();
+            let less_ai = settings.as_ref().and_then(|v| v.get("aiContentReductionEnabled").and_then(|b| b.as_bool()));
+            let likes_private = settings.as_ref().and_then(|v| v.get("userMusicVisibility").and_then(|s| s.as_str())).map(|s| s == "private");
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
                     let Some(ui) = weak.upgrade() else { return };
@@ -316,6 +322,9 @@ impl Ctx {
                         yamusic_core::api::LESS_AI.store(on, std::sync::atomic::Ordering::Relaxed);
                         app.set_less_ai(on);
                     }
+                    if let Some(private) = likes_private {
+                        c.st.borrow_mut().likes_private = private;
+                    }
                 })
             });
         });
@@ -345,12 +354,22 @@ impl Ctx {
         self.update_chart_current();
     }
 
+    /// Предупредить один раз за сессию, если нет подписки Яндекс Плюс.
+    pub(super) fn warn_no_plus(self: &Rc<Self>) {
+        let s = self.player.state();
+        if s.status == Status::Ready && !s.has_plus && !self.st.borrow().plus_warned {
+            self.st.borrow_mut().plus_warned = true;
+            self.toast("Нет активной подписки Яндекс Плюс — сервер отдаёт рекламу вместо треков");
+        }
+    }
+
     /// Пользователь что-то включил: показать плеер и снять с паузы.
     pub(super) fn start(self: &Rc<Self>) {
         self.st.borrow_mut().started = true;
         self.player.send(Cmd::Resume);
         self.st.borrow_mut().track_id = None;
         self.sync_player();
+        self.warn_no_plus();
     }
 
     pub(super) fn play_tracks(self: &Rc<Self>, tracks: Vec<Track>, start: usize, kind: ListKind, id: &str, title: &str) {
@@ -362,6 +381,9 @@ impl Ctx {
         if playing.track.as_ref().map(|t| t.id.as_str()) == tracks.get(start).map(|t| t.id.as_str())
             && (kind != ListKind::Playlist || same_playlist) {
             self.player.send(Cmd::PlayPause);
+            if playing.paused {
+                self.warn_no_plus();
+            }
             return;
         }
         self.player.send(Cmd::PlayList {
@@ -374,29 +396,31 @@ impl Ctx {
     }
 
     pub(super) fn sync_queue(self: &Rc<Self>, s: &yamusic_core::player::Shared) {
-        let ids: Vec<String> = s.upcoming.iter().map(|t| t.id.clone()).collect();
-        if self.st.borrow().playback.queue_ids == ids {
-            return;
-        }
-        self.st.borrow_mut().playback.queue_ids = ids;
         let ui = self.ui();
         let app = ui.global::<App>();
-        app.set_queue(self.track_model(&s.upcoming));
         let (header, title) = match &s.source {
-            Source::Wave => (String::new(), "Моя волна".to_string()),
-            Source::Seed { header, title, .. } => (header.clone(), title.clone()),
+            Source::Wave => ("", "Моя волна"),
+            Source::Seed { header, title, .. } => (header.as_str(), title.as_str()),
             Source::List { kind, title, .. } => (
                 match kind {
                     ListKind::Album => "альбом",
                     ListKind::Artist => "исполнитель",
                     _ => "плейлист",
-                }
-                .to_string(),
-                title.clone(),
+                },
+                title.as_str(),
             ),
         };
-        app.set_queue_header(header.into());
-        app.set_queue_title(title.into());
+        if app.get_queue_header().as_str() != header {
+            app.set_queue_header(header.into());
+        }
+        if app.get_queue_title().as_str() != title {
+            app.set_queue_title(title.into());
+        }
+        if self.st.borrow().playback.queue_ids.iter().eq(s.upcoming.iter().map(|t| &t.id)) {
+            return;
+        }
+        self.st.borrow_mut().playback.queue_ids = s.upcoming.iter().map(|t| t.id.clone()).collect();
+        app.set_queue(self.track_model(&s.upcoming));
     }
 
 
@@ -486,6 +510,7 @@ impl Ctx {
             "ar-popular" => self.st.borrow().artist.tracks.get(i).cloned(),
             "chart" => self.st.borrow().search.chart.get(i).cloned(),
             "results" => self.st.borrow().search.results.get(i).cloned(),
+            "search-history" => self.st.borrow().search.history.get(i).and_then(SearchHistoryEntry::track).cloned(),
             "history" => self.history_track(i),
             "track-card" => self.track_card_similar(i),
             "queue" => self.player.state().upcoming.get(i).cloned(),
@@ -549,7 +574,11 @@ pub(super) fn bind(app: &App, player: &Player) {
     app.on_play_pause(move || {
         let started = CTX.with(|c| c.borrow().as_ref().map(|c| c.st.borrow().started)).unwrap_or(true);
         if started {
+            let paused = p.state().paused;
             p.send(Cmd::PlayPause);
+            if paused {
+                with_ctx(|c| c.warn_no_plus());
+            }
         } else {
             with_ctx(|c| c.start());
         }
@@ -635,7 +664,7 @@ pub(super) fn bind(app: &App, player: &Player) {
     });
     app.on_open_current_artist(|i| {
         with_ctx(|c| {
-            if let Some(a) = c.player.state().track.and_then(|t| t.artist_list.get(i.max(0) as usize).cloned()) {
+            if let Some(a) = c.player.state().track.and_then(|t| t.artist_list.get(i.max(0) as usize).cloned()).filter(|a| !a.id.is_empty()) {
                 c.ui().global::<App>().set_fullscreen(false);
                 c.navigate(Page::Artist, Some(target::artist(&a.id)), true);
             }
@@ -726,7 +755,7 @@ pub(super) fn bind(app: &App, player: &Player) {
     app.on_row_open_artist(|block, i, j| {
         with_ctx(|c| {
             let Some(t) = c.row_track(&block, i.max(0) as usize) else { return };
-            if let Some(a) = t.artist_list.get(j.max(0) as usize) {
+            if let Some(a) = t.artist_list.get(j.max(0) as usize).filter(|a| !a.id.is_empty()) {
                 c.navigate(Page::Artist, Some(target::artist(&a.id)), true);
             }
         })

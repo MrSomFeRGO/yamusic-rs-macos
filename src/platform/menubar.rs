@@ -431,6 +431,10 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
     remove();
     let status_bar = NSStatusBar::systemStatusBar();
     let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
+    let Some(button) = item.button(mtm) else {
+        status_bar.removeStatusItem(&item);
+        return;
+    };
     let target: Retained<MenuTarget> = unsafe { msg_send![MenuTarget::alloc(mtm), init] };
     let fallback = || {
         NSImage::initWithData(
@@ -438,18 +442,16 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
             &NSData::with_bytes(include_bytes!("../../packaging/icons/32.png")),
         )
     };
-    if let Some(button) = item.button(mtm) {
-        if let Some(icon) = symbol("music.note", "Яндекс Музыка").or_else(fallback) {
-            icon.setSize(NSSize::new(16.0, 16.0));
-            icon.setTemplate(true);
-            button.setImage(Some(&icon));
-            button.setImagePosition(NSCellImagePosition::ImageOnly);
-        }
-        button.setToolTip(Some(ns_string!("Яндекс Музыка")));
-        unsafe {
-            button.setTarget(Some(&target));
-            button.setAction(Some(sel!(toggle:)));
-        }
+    if let Some(icon) = symbol("music.note", "Яндекс Музыка").or_else(fallback) {
+        icon.setSize(NSSize::new(16.0, 16.0));
+        icon.setTemplate(true);
+        button.setImage(Some(&icon));
+        button.setImagePosition(NSCellImagePosition::ImageOnly);
+    }
+    button.setToolTip(Some(ns_string!("Яндекс Музыка")));
+    unsafe {
+        button.setTarget(Some(&target));
+        button.setAction(Some(sel!(toggle:)));
     }
 
     let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, MENU_WIDTH, 184.0));
@@ -776,6 +778,10 @@ pub(super) fn dock_menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
         }
         Some(menu.clone())
     })
+}
+
+pub fn active() -> bool {
+    BAR.with(|bar| bar.borrow().is_some())
 }
 
 pub(super) fn remove() {
