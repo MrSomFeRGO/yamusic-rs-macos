@@ -40,6 +40,7 @@ impl Ctx {
             st.nav.forward.clear();
         }
         if moved {
+            self.dismiss_dialogs();
             app.set_track_card_open(false);
             app.set_track_about_open(false);
             app.set_eq_open(false);
@@ -254,6 +255,7 @@ impl Ctx {
         let ui = self.ui();
         let classic = ui.global::<Classic>();
         if ui.global::<App>().get_classic() && classic.get_page_open() {
+            self.dismiss_dialogs();
             classic.invoke_close_pages();
             return;
         }

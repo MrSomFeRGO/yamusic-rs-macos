@@ -427,16 +427,17 @@ impl Ctx {
 
     /// Скачать список в «Музыка/Яндекс Музыка/<папка>», по одному треку, с прогрессом.
     /// Скачать треки в папку с названием списка.
-    pub(super) fn download_list(self: &Rc<Self>, title: String, tracks: Vec<Track>) {
+    pub(super) fn download_list(self: &Rc<Self>, key: String, title: String, tracks: Vec<Track>) {
         let (folder, naming) = list_dir(None, &title);
-        self.download_tracks(folder, naming, tracks);
+        self.download_tracks(key, folder, naming, tracks);
     }
 
-    fn download_tracks(self: &Rc<Self>, folder: std::path::PathBuf, naming: Naming, tracks: Vec<Track>) {
+    fn download_tracks(self: &Rc<Self>, list_key: String, folder: std::path::PathBuf, naming: Naming, tracks: Vec<Track>) {
         if tracks.is_empty() {
             return;
         }
-        if let Some(stop) = self.st.borrow().download_stop() {
+        let Some(net) = self.st.borrow().net.clone() else { return };
+        if let Some(stop) = self.st.borrow().list.download.as_ref().and_then(|d| d.stop_for(&net.uid, Some(&list_key))) {
             stop.store(true, Ordering::Relaxed);
             return;
         }
@@ -444,9 +445,7 @@ impl Ctx {
             self.toast("Скачивание уже идёт");
             return;
         }
-        let Some(net) = self.st.borrow().net.clone() else { return };
         let stop = Arc::new(AtomicBool::new(false));
-        let Some(list_key) = self.st.borrow().list.key.clone() else { return };
         let total = tracks.len();
         self.st.borrow_mut().list.download = Some(ListDownload {
             list_key: ListDownload::key(&net.uid, &list_key),
@@ -566,7 +565,8 @@ pub(super) fn bind(app: &App) {
             let Some(data) = c.list() else { return };
             let Data::List(l) = &*data else { return };
             let (folder, naming) = list_dir(l.album.as_ref().map(|a| a.artists.as_str()), &l.title);
-            c.download_tracks(folder, naming, l.tracks.clone());
+            let Some(key) = c.st.borrow().list.key.clone() else { return };
+            c.download_tracks(key, folder, naming, l.tracks.clone());
         })
     });
 }

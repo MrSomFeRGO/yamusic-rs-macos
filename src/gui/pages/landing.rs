@@ -90,11 +90,12 @@ fn afisha_size(px: u32) -> u32 {
     [100, 200, 400].into_iter().find(|&s| s >= px).unwrap_or(400)
 }
 
-/// Карточка блока лендинга для сетки «Смотреть всё».
+/// Ключ чарта не зависит от последнего открытого списка.
 fn chart_target(p: Option<&Playlist>) -> String {
     p.map_or_else(|| format!("playlist:{CHART_ID}"), |p| yamusic_core::api::target::playlist(&p.uid, &p.kind))
 }
 
+/// Карточка блока лендинга для сетки «Смотреть всё».
 fn grid_card(c: Card2) -> Card {
     Card { title: c.title, subtitle: c.subtitle, year: c.sub2, likes: c.likes, covers: c.covers, round: c.round, explicit: c.explicit, target: c.target, kind: c.kind, lines: Default::default() }
 }
@@ -1067,7 +1068,8 @@ pub(super) fn register(app: &App) {
         with_ctx(|c| {
             let tracks = LS.with(|l| l.borrow().chart_tracks.clone());
             let (_, title) = c.chart_id();
-            c.download_list(title, tracks);
+            let Some(key) = c.chart_target() else { return };
+            c.download_list(key, title, tracks);
         })
     });
     app.on_open_chart_menu(|x, y| with_ctx(|c| c.open_chart_menu(x, y)));
@@ -1128,4 +1130,12 @@ pub(super) fn register(app: &App) {
             c.show_grid_tab();
         })
     });
+}
+
+#[cfg(test)]
+#[test]
+fn chart_has_its_own_download_key_even_without_playlist_metadata() {
+    assert_eq!(chart_target(None), format!("playlist:{CHART_ID}"));
+    let chart = Playlist { uid: "12".into(), kind: "34".into(), ..Default::default() };
+    assert_eq!(chart_target(Some(&chart)), "playlist:12:34");
 }
