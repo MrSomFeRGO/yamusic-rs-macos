@@ -104,6 +104,17 @@ fn macos_update<'a>(tag: &'a str, current: &str) -> Option<&'a str> {
     (latest.3 > 0 && latest > parse_macos_version(current)?).then_some(version)
 }
 
+/// Версии подписанного Info.plist должны соответствовать новому релизу из tools/macos.sh.
+#[cfg(any(target_os = "macos", test))]
+pub fn matches_macos_release(current: &str, release: &str, short: &str, build: &str) -> bool {
+    let Some(version @ (x, y, z, rev)) = parse_macos_version(release) else { return false };
+    (1..=99).contains(&x) && y <= 99 && z <= 99 && (1..=99).contains(&rev)
+        && parse_macos_version(current).is_some_and(|old| version > old)
+        && short == format!("{x}.{y}.{z}")
+        && release == format!("{short}-{rev}")
+        && build == format!("{}.{z}.{rev}", x * 100 + y)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -258,6 +269,25 @@ mod tests {
         assert_eq!(parse_version("1.10"), Some((1, 10, 0)));
         assert!(parse_version("v0.10.0") > parse_version("0.9.9"));
         assert_eq!(parse_version("latest"), None);
+    }
+
+    #[test]
+    fn signed_macos_versions() {
+        assert!(matches_macos_release("1.2.1-3", "1.2.1-10", "1.2.1", "102.1.10"));
+        assert!(matches_macos_release("1.2.1-10", "1.2.2-1", "1.2.2", "102.2.1"));
+        for (release, short, build) in [
+            ("1.2.2-1", "1.2.1", "102.1.3"),
+            ("1.2.2-1", "1.2.2", "102.2.2"),
+            ("1.2.2-1", "1.2.1", "102.2.1"),
+            ("1.2.1-3", "1.2.1", "102.1.3"),
+            ("1.2.1-2", "1.2.1", "102.1.2"),
+            ("1.2.2-0", "1.2.2", "102.2.0"),
+            ("1.100.2-1", "1.100.2", "200.2.1"),
+            ("1.2.2-01", "1.2.2", "102.2.1"),
+            ("invalid", "", ""),
+        ] {
+            assert!(!matches_macos_release("1.2.1-3", release, short, build), "{release} {short} {build}");
+        }
     }
 
     #[test]

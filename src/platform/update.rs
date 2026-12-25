@@ -140,31 +140,105 @@ fn verify_leaf_certificate(cert: std::io::Result<Vec<u8>>, expected: &str) -> Re
 }
 
 #[cfg(target_os = "macos")]
-fn verify_update(new: &Path, stage: &Path) -> Res<()> {
-    let verified = std::process::Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
+fn universal_architectures(details: &str) -> Res<Vec<&str>> {
+    let archs: Vec<_> = details.lines().rev()
+        .find_map(|line| line.strip_prefix("Format="))
+        .and_then(|s| s.strip_prefix("app bundle with Mach-O universal ("))
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or_default().split_ascii_whitespace().collect();
+    if !archs.contains(&"arm64") || !archs.contains(&"x86_64") {
+        return Err("для обновления нужна сборка arm64 и x86_64".into());
+    }
+    Ok(archs)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_plist(info: &serde_json::Value, current: &str, release: &str) -> Res<()> {
+    if info["CFBundleIdentifier"] != super::sys::APP_ID || info["CFBundleExecutable"] != APP.name {
+        return Err("обновление предназначено для другого приложения".into());
+    }
+    let short = info["CFBundleShortVersionString"].as_str().unwrap_or_default();
+    let build = info["CFBundleVersion"].as_str().unwrap_or_default();
+    if !yamusic_core::update::matches_macos_release(current, release, short, build) {
+        return Err("версия приложения не соответствует обновлению".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_update(new: &Path, stage: &Path, release: &str) -> Res<()> {
+    use std::process::Command;
+    let verified = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict", "--all-architectures"])
         .arg(new)
         .output()
         .is_ok_and(|output| output.status.success());
-
+    if !verified {
+        return Err("повреждена подпись обновления".into());
+    }
     // У срезов универсального приложения могут быть разные подписи.
     let details = verify_signing_certificate(new, stage, "new", None)?;
     let details = String::from_utf8_lossy(&details);
-    let format = details.lines().rev()
-        .find_map(|line| line.strip_prefix("Format="))
-        .and_then(|line| line.strip_prefix("app bundle with Mach-O "))
-        .ok_or(SIGNATURE_MISMATCH)?;
-    if let Some(architectures) = format.strip_prefix("universal (") {
-        let architectures = architectures.strip_suffix(')').ok_or(SIGNATURE_MISMATCH)?;
-        for (index, arch) in architectures.split_ascii_whitespace().enumerate() {
-            verify_signing_certificate(new, stage, &format!("slice-{index}-cert"), Some(arch))?;
-        }
-    } else if !format.starts_with("thin (") {
-        return Err(SIGNATURE_MISMATCH.into());
+    for (index, arch) in universal_architectures(&details)?.into_iter().enumerate() {
+        verify_signing_certificate(new, stage, &format!("slice-{index}-cert"), Some(arch))?;
     }
+    let plist = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(new.join("Contents/Info.plist"))
+        .output().map_err(|e| format!("не удалось прочитать Info.plist: {e}"))?;
+    if !plist.status.success() {
+        return Err("не удалось прочитать Info.plist обновления".into());
+    }
+    let info = serde_json::from_slice(&plist.stdout).map_err(|_| "неверный Info.plist обновления")?;
+    verify_plist(&info, APP_VERSION, release)
+}
 
-    if !verified {
-        return Err("повреждена подпись обновления".into());
+// Darwin, <sys/stdio.h>. На томах без поддержки обмена оставляем установленную версию на месте.
+#[cfg(target_os = "macos")]
+const RENAME_SWAP: u32 = 0x00000002;
+#[cfg(target_os = "macos")]
+const RENAME_EXCL: u32 = 0x00000004;
+
+#[cfg(target_os = "macos")]
+fn rename_bundle(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+    }
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // Обе строки завершаются нулём и живут до возврата из renamex_np.
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn replace_bundle(app: &Path, new: &Path, launch: impl FnOnce() -> Res<()>) -> Res<()> {
+    let old = old_path(app);
+    // Сначала занимаем путь резервной копии без перезаписи чужого файла.
+    rename_bundle(new, &old, RENAME_EXCL).map_err(|e| format!("не удалось подготовить {}: {e}", old.display()))?;
+    if let Err(e) = rename_bundle(app, &old, RENAME_SWAP) {
+        let _ = rename_bundle(&old, new, RENAME_EXCL);
+        return Err(format!("не удалось заменить .app: {e}"));
+    }
+    let marker = old.join(BACKUP_MARKER);
+    let marked = std::fs::File::create_new(&marker);
+    let result = match &marked {
+        Ok(_) => launch(),
+        Err(e) => Err(format!("не удалось пометить резервную копию: {e}")),
+    };
+    if let Err(e) = result {
+        if marked.is_ok() {
+            let _ = std::fs::remove_file(marker);
+        }
+        rename_bundle(app, &old, RENAME_SWAP)
+            .map_err(|restore| format!("{e}, не удалось вернуть {}: {restore}", old.display()))?;
+        rename_bundle(&old, new, RENAME_EXCL)
+            .map_err(|cleanup| format!("{e}, не удалось убрать {}: {cleanup}", old.display()))?;
+        return Err(e);
     }
     Ok(())
 }
@@ -241,45 +315,15 @@ pub fn install(r: &Release, mut on_progress: impl FnMut(u64, u64)) -> Res<()> {
             return Err("файл yamusic-rs в приложении не исполняемый".into());
         }
 
-        verify_update(&new, &stage)?;
-
-        let old = old_path(app);
-        match old.symlink_metadata() {
-            Ok(_) => return Err(format!("путь резервной копии уже занят: {}", old.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("не удалось проверить путь резервной копии: {e}")),
-        }
-        fs::rename(app, &old).map_err(|e| format!("не удалось заменить .app: {e}"))?;
-        let marker = old.join(BACKUP_MARKER);
-        let mut marked = false;
-        let result = (|| {
-            fs::File::create_new(&marker).map_err(|e| format!("не удалось пометить резервную копию: {e}"))?;
-            marked = true;
-            fs::rename(&new, app).map_err(|e| format!("не удалось заменить .app: {e}"))?;
-            let launched = Command::new("/usr/bin/open").arg("-n").arg(app).args(["--args", AFTER_UPDATE]).status();
-            match launched {
-                Ok(status) if status.success() => Ok(()),
-                failure => {
-                    let e = match failure {
-                        Ok(status) => status.to_string(),
-                        Err(e) => e.to_string(),
-                    };
-                    fs::rename(app, &new).map_err(|restore| format!("новая версия не запустилась: {e}, не удалось переместить .app для отката: {restore}"))?;
-                    Err(format!("новая версия не запустилась: {e}"))
-                }
+        verify_update(&new, &stage, &r.version)?;
+        replace_bundle(app, &new, || {
+            let status = Command::new("/usr/bin/open").arg("-n").arg(app).args(["--args", AFTER_UPDATE])
+                .status().map_err(|e| format!("новая версия не запустилась: {e}"))?;
+            if !status.success() {
+                return Err(format!("новая версия не запустилась: {status}"));
             }
-        })();
-        if let Err(e) = result {
-            if marked {
-                let _ = fs::remove_file(&marker);
-            }
-            if let Err(restore) = fs::rename(&old, app) {
-                yamusic_core::config::log(format!("обновление .app: {e}, откат: {restore}"));
-                return Err(format!("не удалось вернуть старую версию из {}", old.display()));
-            }
-            return Err(e);
-        }
-        Ok(())
+            Ok(())
+        })
     })();
     let _ = fs::remove_dir_all(&stage);
     result
@@ -319,6 +363,67 @@ mod tests {
         assert_eq!(old_path(app), Path::new("/Applications/Яндекс Музыка RS.yamusic-update-backup.app"));
         assert_eq!(bundle_path(Path::new("/project/target/fast/yamusic-rs")), None);
         assert_eq!(bundle_path(&app.join("Contents/Resources/yamusic-rs")), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn signed_bundle_identity_and_architectures() {
+        let info = serde_json::json!({
+            "CFBundleIdentifier": "io.github.spolzermod.yamusic-rs",
+            "CFBundleExecutable": "yamusic-rs",
+            "CFBundleShortVersionString": "1.2.2",
+            "CFBundleVersion": "102.2.1",
+        });
+        assert!(verify_plist(&info, "1.2.1-3", "1.2.2-1").is_ok());
+        for key in ["CFBundleIdentifier", "CFBundleExecutable", "CFBundleShortVersionString", "CFBundleVersion"] {
+            let mut wrong = info.clone();
+            wrong[key] = "other".into();
+            assert!(verify_plist(&wrong, "1.2.1-3", "1.2.2-1").is_err());
+            wrong[key] = serde_json::Value::Null;
+            assert!(verify_plist(&wrong, "1.2.1-3", "1.2.2-1").is_err());
+        }
+        for (format, valid) in [
+            ("thin (arm64)", false),
+            ("universal (x86_64 arm64e)", false),
+            ("universal (arm64)", false),
+            ("universal (x86_64 arm64)", true),
+            ("universal (arm64 x86_64)", true),
+        ] {
+            let details = format!("Format=app bundle with Mach-O {format}\n");
+            assert_eq!(universal_architectures(&details).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn bundle_swap_preserves_backup_and_rolls_back_launch_failure() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("yamusic-swap-{}", std::process::id()));
+        let app = dir.join("Музыка.app");
+        let new = dir.join("stage/new.app");
+        let old = old_path(&app);
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&app).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(app.join("old"), []).unwrap();
+        fs::write(new.join("new"), []).unwrap();
+        fs::create_dir(&old).unwrap();
+        assert!(replace_bundle(&app, &new, || panic!()).is_err());
+        fs::remove_dir(&old).unwrap();
+        let failed = replace_bundle(&app, &new, || {
+            assert!(app.join("new").is_file());
+            assert!(old.join("old").is_file());
+            Err("ошибка запуска".into())
+        });
+        assert_eq!(failed, Err("ошибка запуска".into()));
+        assert!(app.join("old").is_file());
+        assert!(!app.join(BACKUP_MARKER).exists());
+        assert!(!old.exists());
+        replace_bundle(&app, &new, || Ok(())).unwrap();
+        assert!(app.join("new").is_file());
+        assert!(old.join("old").is_file());
+        assert!(old.join(BACKUP_MARKER).is_file());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

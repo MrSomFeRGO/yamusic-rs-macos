@@ -17,7 +17,7 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use yamusic_core::api::Track;
 use yamusic_core::config::log;
-use yamusic_core::player::{Player, Repeat};
+use yamusic_core::player::{Cmd, Player, Repeat};
 
 use super::{menubar, sys, MediaEvent};
 
@@ -61,6 +61,15 @@ thread_local! {
     static UPDATE: RefCell<Update> = RefCell::new(Update::default());
 }
 
+// При загрузке playing ещё false, даже если трек должен заиграть сразу.
+fn loading_command(event: MediaEvent, paused: bool) -> Option<Cmd> {
+    match event {
+        MediaEvent::Play if paused => Some(Cmd::Resume),
+        MediaEvent::Pause if !paused => Some(Cmd::PlayPause),
+        _ => None,
+    }
+}
+
 pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Sync + 'static) {
     let Some(_mtm) = MainThreadMarker::new() else {
         return;
@@ -92,6 +101,15 @@ pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Syn
             let player = player.clone();
             let handler = RcBlock::new(move |arg: NonNull<MPRemoteCommandEvent>| {
                 if let Some(event) = event {
+                    if matches!(event, MediaEvent::Play | MediaEvent::Pause) {
+                        let state = player.state();
+                        if state.loading {
+                            if let Some(cmd) = loading_command(event, state.paused) {
+                                player.send(cmd);
+                            }
+                            return MPRemoteCommandHandlerStatus::Success;
+                        }
+                    }
                     on_event(event);
                 } else if let Some(event) = arg.as_ref().downcast_ref::<MPChangePlaybackPositionCommandEvent>() {
                     // Связываем перемотку с текущим треком до перехода в главный поток.
@@ -134,14 +152,17 @@ pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Syn
     SESSION.with(|session| *session.borrow_mut() = Some(Session { player, timer, commands }));
 }
 
-pub(super) fn dock_state() -> (bool, bool, bool) {
+pub(super) fn dock_state() -> (Option<(String, bool)>, bool) {
     SESSION.with(|session| {
         let session = session.borrow();
-        let Some(session) = session.as_ref() else { return (false, false, false) };
+        let Some(session) = session.as_ref() else { return (None, false) };
         let state = session.player.state();
-        let has_track = state.track.is_some();
-        let liked = state.track.as_ref().is_some_and(|t| session.player.is_liked(&t.id));
-        (has_track, has_track && state.playing, liked)
+        let track = state.track.map(|t| {
+            let liked = session.player.is_liked(&t.id);
+            (t.id, liked)
+        });
+        let playing = track.is_some() && state.playing;
+        (track, playing)
     })
 }
 
@@ -177,7 +198,8 @@ struct Update {
     sampled: Option<(Instant, f32)>,
     cover_url: Option<String>,
     cover: Option<Cover>,
-    cover_requested: bool,
+    cover_failures: usize,
+    retry_cover_at: Option<Instant>,
     pending: Option<mpsc::Receiver<Option<Vec<u8>>>>,
     cache: VecDeque<(String, Cover)>,
 }
@@ -248,6 +270,7 @@ impl Update {
         if !same_track || state_changed || cover_changed || self.liked != liked {
             let title = track.map(title);
             menubar::update(
+                track.map(|t| t.id.as_str()),
                 title.as_deref(),
                 track.map_or("", |t| t.artists.as_str()),
                 playing,
@@ -286,36 +309,52 @@ impl Update {
         self.sampled = Some((now, s.position));
     }
 
+    fn cover_failed(&mut self, now: Instant) {
+        // Три повтора после первой попытки, без фонового опроса при долгом отсутствии сети.
+        self.retry_cover_at = [2, 8, 30].get(self.cover_failures)
+            .map(|&seconds| now + Duration::from_secs(seconds));
+        self.cover_failures += 1;
+    }
+
     fn update_cover(&mut self, track: Option<&Track>, changed: bool) -> bool {
         if changed {
             // У каждого запроса свой канал. После смены URL старый результат уже некому принять.
             self.pending = None;
             self.cover = None;
-            self.cover_requested = false;
+            self.cover_failures = 0;
+            self.retry_cover_at = None;
             self.cover_url = track.and_then(|t| t.cover_url(400));
         }
         let Some(url) = self.cover_url.as_ref().filter(|_| self.cover.is_none()) else {
             return changed;
         };
+        let now = Instant::now();
         if let Some(rx) = self.pending.take() {
             match rx.try_recv() {
-                Ok(data) => {
-                    if let Some(cover) = data.as_deref().and_then(Cover::new) {
-                        self.cache.push_front((url.clone(), cover));
-                        self.cache.truncate(4);
-                    }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending = Some(rx);
+                    return changed;
                 }
-                Err(mpsc::TryRecvError::Empty) => self.pending = Some(rx),
-                Err(mpsc::TryRecvError::Disconnected) => {}
+                result => {
+                    let Some(cover) = result.ok().flatten().as_deref().and_then(Cover::new) else {
+                        self.cover_failed(now);
+                        return changed;
+                    };
+                    self.cache.push_front((url.clone(), cover));
+                    self.cache.truncate(4);
+                }
             }
         }
         if let Some((_, cover)) = self.cache.iter().find(|(cached, _)| cached == url) {
             self.cover = Some(cover.clone());
             return true;
         }
-        // После ошибки повторяем запрос при следующем переходе на обложку.
-        if !self.cover_requested {
-            self.cover_requested = true;
+        // Следующий трек альбома может использовать тот же URL после исчерпания повторов.
+        if self.retry_cover_at.is_none() && self.track.as_ref().map(|t| &t.id) != track.map(|t| &t.id) {
+            self.cover_failures = 0;
+        }
+        if self.cover_failures == 0 || self.retry_cover_at.is_some_and(|at| now >= at) {
+            self.retry_cover_at = None;
             let (tx, rx) = mpsc::channel();
             let download = url.clone();
             match std::thread::Builder::new()
@@ -332,7 +371,10 @@ impl Update {
                     let _ = tx.send(bytes.map(|bytes| bytes.to_vec()));
                 }) {
                 Ok(_) => self.pending = Some(rx),
-                Err(e) => log(format!("Now Playing: не запустилась загрузка обложки: {e}")),
+                Err(e) => {
+                    self.cover_failed(now);
+                    log(format!("Now Playing: не запустилась загрузка обложки: {e}"));
+                }
             }
         }
         changed
@@ -423,5 +465,33 @@ fn publish(
                 (true, true) => MPNowPlayingPlaybackState::Playing,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_and_pause_during_loading_use_pause_intent() {
+        assert!(loading_command(MediaEvent::Play, false).is_none());
+        assert!(loading_command(MediaEvent::Pause, true).is_none());
+        assert!(matches!(loading_command(MediaEvent::Play, true), Some(Cmd::Resume)));
+        assert!(matches!(loading_command(MediaEvent::Pause, false), Some(Cmd::PlayPause)));
+    }
+
+    #[test]
+    fn cover_retries_are_bounded_and_reset_on_url_change() {
+        let mut update = Update::default();
+        let now = Instant::now();
+        for seconds in [2, 8, 30] {
+            update.cover_failed(now);
+            assert_eq!(update.retry_cover_at, Some(now + Duration::from_secs(seconds)));
+        }
+        update.cover_failed(now);
+        assert!(update.retry_cover_at.is_none());
+        update.update_cover(None, true);
+        assert_eq!(update.cover_failures, 0);
+        assert!(update.retry_cover_at.is_none());
     }
 }

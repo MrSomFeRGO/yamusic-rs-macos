@@ -6,11 +6,12 @@ use objc2::{sel, AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSApplicationTerminateReply, NSImage, NSMenu, NSModalResponseOK, NSOpenPanel, NSScreen, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowDidExitFullScreenNotification, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWindowCollectionBehavior, NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
+    NSWindowStyleMask, NSWindowTitleVisibility,
     NSWindowWillEnterFullScreenNotification,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSActivityOptions, NSBundle, NSData, NSHomeDirectory, NSLocale, NSProcessInfo,
+    ns_string, NSArray, NSActivityOptions, NSBundle, NSData, NSDictionary, NSHomeDirectory, NSLocale, NSProcessInfo,
     NSNotificationCenter, NSString, NSURL,
 };
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -73,8 +74,10 @@ static APP_ACTIONS: OnceLock<ApplicationActions> = OnceLock::new();
 thread_local! {
     static TERMINATION_PENDING: Cell<bool> = const { Cell::new(false) };
     static FULLSCREEN_OBSERVERS: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(Vec::new()) };
-    static ACTIVE_SPACE_BEHAVIOR: RefCell<Option<NSWindowCollectionBehavior>> = const { RefCell::new(None) };
+    static FULLSCREEN_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static ACTIVE_SPACE_BEHAVIOR: RefCell<Option<(Retained<NSWindow>, NSWindowCollectionBehavior)>> = const { RefCell::new(None) };
     static ACTIVE_SPACE_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static DEFERRED_SPACE_RESTORE: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 pub fn reply_to_termination() {
@@ -164,8 +167,8 @@ fn move_to_active_space(w: &NSWindow) -> bool {
     ACTIVE_SPACE_BEHAVIOR.with(|saved| {
         let mut saved = saved.borrow_mut();
         // Несколько показов подряд не должны затереть исходное поведение временным.
-        if saved.is_none() {
-            *saved = Some(behavior);
+        if saved.as_ref().is_none_or(|(window, _)| !std::ptr::eq(&**window, w)) {
+            *saved = Some((Retained::from(w), behavior));
         }
     });
     // `CanJoinAllSpaces` и `MoveToActiveSpace` взаимоисключающие, AppKit проверяет это.
@@ -177,25 +180,29 @@ fn move_to_active_space(w: &NSWindow) -> bool {
     true
 }
 
+fn restore_active_space(window: &NSWindow, generation: u64) {
+    if ACTIVE_SPACE_GENERATION.get() != generation {
+        return;
+    }
+    if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        DEFERRED_SPACE_RESTORE.set(Some(generation));
+        return;
+    }
+    let saved = ACTIVE_SPACE_BEHAVIOR.with(|saved| {
+        saved.borrow_mut().take_if(|(owner, _)| std::ptr::eq(&**owner, window))
+    });
+    if let Some((_, behavior)) = saved {
+        window.setCollectionBehavior(behavior);
+    }
+}
+
 fn restore_active_space_later(w: &Retained<NSWindow>) {
     let window = w.clone();
-    let generation = ACTIVE_SPACE_GENERATION.with(|generation| {
-        let next = generation.get().wrapping_add(1);
-        generation.set(next);
-        next
-    });
+    let generation = ACTIVE_SPACE_GENERATION.get().wrapping_add(1);
+    ACTIVE_SPACE_GENERATION.set(generation);
+    DEFERRED_SPACE_RESTORE.set(None);
     slint::Timer::single_shot(Duration::from_millis(120), move || {
-        if ACTIVE_SPACE_GENERATION.with(|generation| generation.get()) != generation {
-            return;
-        }
-        // В fullscreen окно живёт на собственном Space; исходное поведение вернём позже.
-        if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
-            return;
-        }
-        let saved = ACTIVE_SPACE_BEHAVIOR.with(|saved| saved.borrow_mut().take());
-        if let Some(behavior) = saved {
-            window.setCollectionBehavior(behavior);
-        }
+        restore_active_space(&window, generation);
     });
 }
 
@@ -273,21 +280,44 @@ pub fn is_minimized(w: &slint::Window) -> bool {
 pub fn watch_native_fullscreen(w: &slint::Window, changed: fn(bool)) -> bool {
     let Some(w) = window(w) else { return false };
     let center = NSNotificationCenter::defaultCenter();
+    FULLSCREEN_GENERATION.set(FULLSCREEN_GENERATION.get().wrapping_add(1));
     FULLSCREEN_OBSERVERS.with(|observers| {
         let mut observers = observers.borrow_mut();
         for observer in observers.drain(..) {
             unsafe { center.removeObserver(observer.as_ref()) };
         }
-        for (name, fullscreen) in unsafe {
+        enum Transition { Entering, Entered, Exited }
+        for (name, transition) in unsafe {
             [
-                (NSWindowWillEnterFullScreenNotification, true),
-                (NSWindowDidExitFullScreenNotification, false),
-                (ns_string!("NSWindowDidFailToEnterFullScreenNotification"), false),
-                (ns_string!("NSWindowDidFailToExitFullScreenNotification"), true),
+                (NSWindowWillEnterFullScreenNotification, Transition::Entering),
+                (NSWindowDidEnterFullScreenNotification, Transition::Entered),
+                (NSWindowDidExitFullScreenNotification, Transition::Exited),
             ]
         } {
+            let window = w.clone();
             let block = block2::RcBlock::new(move |_| {
-                changed(fullscreen);
+                let generation = FULLSCREEN_GENERATION.get().wrapping_add(1);
+                FULLSCREEN_GENERATION.set(generation);
+                if matches!(transition, Transition::Entering) {
+                    // Об ошибке входа AppKit сообщает только делегату winit. Если DidEnter
+                    // не пришёл, сверяемся с окном после анимации, не подменяя делегат.
+                    let window = window.clone();
+                    slint::Timer::single_shot(Duration::from_secs(2), move || {
+                        if FULLSCREEN_GENERATION.get() == generation
+                            && !window.styleMask().contains(NSWindowStyleMask::FullScreen)
+                        {
+                            if let Some(space) = DEFERRED_SPACE_RESTORE.take() {
+                                restore_active_space(&window, space);
+                            }
+                            changed(false);
+                        }
+                    });
+                } else if matches!(transition, Transition::Exited) {
+                    if let Some(space) = DEFERRED_SPACE_RESTORE.take() {
+                        restore_active_space(&window, space);
+                    }
+                }
+                changed(!matches!(transition, Transition::Exited));
             });
             // Уведомления относятся только к этому NSWindow.
             observers.push(unsafe { center.addObserverForName_object_queue_usingBlock(
@@ -404,7 +434,12 @@ fn is_app_bundle(exe: &std::path::Path) -> bool {
     };
     bundle.extension().is_some_and(|ext| ext == "app")
         && exe.starts_with(bundle.join("Contents/MacOS"))
-        && !exe.components().any(|component| component.as_os_str() == "target")
+        && !["/Volumes", "/private/var/folders", "/var/folders", "/private/tmp", "/tmp"]
+            .iter().any(|root| exe.starts_with(root))
+        && !exe.components().any(|component| {
+            let name = component.as_os_str();
+            name == "target" || name == "AppTranslocation"
+        })
 }
 
 fn autostart_exe() -> Res<PathBuf> {
@@ -458,11 +493,41 @@ pub fn set_autostart(on: bool) -> bool {
 
 pub fn refresh_autostart() {
     let file = autostart_file();
-    if file.is_file() {
-        if let Ok(exe) = autostart_exe() {
-            let _ = write_autostart(&file, &exe).map_err(yamusic_core::config::log);
-        }
+    if !file.is_file() {
+        return;
     }
+    let Ok(exe) = autostart_exe() else { return };
+    // Другую установленную копию можно выбрать явно в настройках. Автоматически
+    // поправляем путь лишь после перемещения или удаления прежней копии.
+    let previous = autoreleasepool(|_| {
+        let path = NSString::from_str(file.to_str()?);
+        // Ключи plist — строки, типы значений проверяем перед использованием.
+        #[allow(deprecated)]
+        let info = unsafe { NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfFile(&path) }?;
+        let args = info.objectForKey(ns_string!("ProgramArguments"))?;
+        let first = args.downcast_ref::<NSArray>()?.firstObject()?;
+        Some(PathBuf::from(first.downcast_ref::<NSString>()?.to_string()))
+    });
+    if previous.is_some_and(|path| is_app_bundle(&path) && path.is_file()) {
+        return;
+    }
+    let _ = write_autostart(&file, &exe).map_err(yamusic_core::config::log);
+}
+
+#[cfg(test)]
+#[test]
+fn autostart_ignores_temporary_bundles() {
+    for root in ["/Volumes/Музыка", "/private/var/folders/ab", "/var/folders/a/T", "/tmp",
+        "/private/tmp", "/Users/test/AppTranslocation/id/d", "/dev/target/macos"]
+    {
+        let exe = PathBuf::from(root).join("Музыка.app/Contents/MacOS/yamusic-rs");
+        assert!(!is_app_bundle(&exe), "{root}");
+    }
+    for root in ["/Applications", "/Users/test/Applications", "/Users/test/Volumes"] {
+        let exe = PathBuf::from(root).join("Музыка.app/Contents/MacOS/yamusic-rs");
+        assert!(is_app_bundle(&exe), "{root}");
+    }
+    assert!(!is_app_bundle(std::path::Path::new("/dev/fast/yamusic-rs")));
 }
 
 static LISTENER: OnceLock<(PathBuf, UnixListener)> = OnceLock::new();

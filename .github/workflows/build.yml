@@ -3,8 +3,8 @@
 # yamusic-rs-universal.dmg и yamusic-rs-macos-universal.zip. Тег macos-v* (например macos-v1.2.1-1): то же
 # и релиз с обоими файлами. Встроенное автообновление на macOS ищет в релизе файл с именем
 # ровно yamusic-rs-macos-universal.zip — переименовывать его нельзя.
-# Подпись опциональна: секреты SIGN_CERT_P12, SIGN_CERT_PASSWORD и SIGN_IDENTITY подписывают
-# .app Developer ID или самоподписанным сертификатом, без них tools/macos.sh делает ad-hoc.
+# Для релиза обязательна подпись с сертификатом из src/platform/update.rs.
+# Для ручной проверки без секретов tools/macos.sh допускает ad-hoc.
 name: Сборка
 
 on:
@@ -20,7 +20,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
       # secrets нельзя использовать в if, поэтому вычисляем флаги здесь.
       BUILD_UNIVERSAL: ${{ startsWith(github.ref, 'refs/tags/macos-v') || github.event_name == 'workflow_dispatch' }}
-      HAS_SIGN_CERT: ${{ secrets.SIGN_CERT_P12 != '' && secrets.SIGN_IDENTITY != '' }}
+      HAS_SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY != '' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -53,37 +53,72 @@ jobs:
       - run: cargo lint
       - run: cargo tests
 
-      # Опционально: импорт сертификата подписи из секретов. На self-hosted Mac
+      # Импорт сертификата подписи из секретов. На self-hosted Mac
       # сертификат уже может быть в связке ключей — тогда временную не создаём.
       - name: Импорт сертификата подписи
-        if: env.BUILD_UNIVERSAL == 'true' && env.HAS_SIGN_CERT == 'true'
+        if: env.BUILD_UNIVERSAL == 'true' && env.HAS_SIGN_IDENTITY == 'true'
+        id: signing
+        shell: bash
         env:
           SIGN_CERT_P12: ${{ secrets.SIGN_CERT_P12 }}
           SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
           SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
         run: |
-          if security find-identity -v -p codesigning | grep -Fq "\"$SIGN_IDENTITY\""; then
+          if security find-identity -v -p codesigning | grep -F "\"$SIGN_IDENTITY\"" >/dev/null; then
             echo "Сертификат уже доступен в локальной связке ключей"
             exit 0
           fi
-          KEYCHAIN_PASS="ci-build-keychain"
-          rm -f "$HOME/Library/Keychains/build.keychain-db"
-          printf '%s' "$SIGN_CERT_P12" | base64 --decode > "$RUNNER_TEMP/sign.p12"
-          security create-keychain -p "$KEYCHAIN_PASS" build.keychain-db
-          security set-keychain-settings -lut 21600 build.keychain-db
-          security unlock-keychain -p "$KEYCHAIN_PASS" build.keychain-db
-          security import "$RUNNER_TEMP/sign.p12" -k build.keychain-db -P "$SIGN_CERT_PASSWORD" -A -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" build.keychain-db
-          security list-keychains -d user -s build.keychain-db $(security list-keychains -d user | tr -d ' "')
-          rm -f "$RUNNER_TEMP/sign.p12"
+          if [ -z "$SIGN_CERT_P12" ]; then
+            echo "::error::Нет локального сертификата или SIGN_CERT_P12"
+            exit 1
+          fi
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/yamusic-sign.XXXXXXXX")
+          keychain="$dir/signing.keychain-db"
+          trap 'rm -f "$dir/sign.p12"' EXIT
+          security list-keychains -d user > "$dir/list"
+          previous=()
+          while IFS= read -r line; do
+            [[ $line =~ ^[[:space:]]*\"(.*)\"[[:space:]]*$ ]] || exit 1
+            previous+=("${BASH_REMATCH[1]}")
+            printf '%s\n' "${BASH_REMATCH[1]}"
+          done < "$dir/list" > "$dir/previous"
+          rm "$dir/list"
+          printf '%s' "$SIGN_CERT_P12" | base64 --decode > "$dir/sign.p12"
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$keychain"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$dir/sign.p12" -k "$keychain" -P "$SIGN_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" "${previous[@]}"
 
       # Скрипт сам делает .app, .dmg и ZIP для автообновления (ditto с
       # --sequesterRsrc --keepParent): перепаковывать ZIP ещё раз не нужно.
       - name: Universal .app, .dmg и ZIP
         if: env.BUILD_UNIVERSAL == 'true'
         env:
-          SIGN_IDENTITY: ${{ env.HAS_SIGN_CERT == 'true' && secrets.SIGN_IDENTITY || '' }}
+          VERIFY_RELEASE: ${{ startsWith(github.ref, 'refs/tags/macos-v') }}
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
         run: ./tools/macos.sh --universal
+
+      - name: Восстановить список связок и удалить временную
+        if: always() && steps.signing.outputs.dir != ''
+        shell: bash
+        env:
+          SIGN_DIR: ${{ steps.signing.outputs.dir }}
+        run: |
+          previous=()
+          while IFS= read -r path; do
+            previous+=("$path")
+          done < "$SIGN_DIR/previous"
+          result=0
+          security list-keychains -d user -s "${previous[@]}" || result=1
+          security delete-keychain "$SIGN_DIR/signing.keychain-db" || result=1
+          rm -f "$SIGN_DIR/previous"
+          rmdir "$SIGN_DIR"
+          exit "$result"
 
       - name: SHA-256
         if: env.BUILD_UNIVERSAL == 'true'
@@ -102,16 +137,6 @@ jobs:
           name: yamusic-rs-macos-universal.zip
           path: target/macos/yamusic-rs-macos-universal.zip
           archive: false
-
-      # Чистим временный keychain даже при падении сборки или подписи.
-      - name: Удалить временный keychain
-        if: always() && env.BUILD_UNIVERSAL == 'true' && env.HAS_SIGN_CERT == 'true'
-        run: |
-          keychain="$HOME/Library/Keychains/build.keychain-db"
-          if [ -f "$keychain" ]; then
-            security delete-keychain "$keychain" || true
-            rm -f "$keychain"
-          fi
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/macos-v') && github.event.created

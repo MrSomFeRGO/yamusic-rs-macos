@@ -8,6 +8,7 @@
 # qlmanage на macOS 15 отдаёт картинку половинного размера и теряет чёрный фон.
 # Подпись: SIGN_IDENTITY (Developer ID с --timestamp или самоподписанный сертификат
 # без него), без неё — ad-hoc, только для проверки.
+# VERIFY_RELEASE=true требует Universal и проверяет подпись ZIP перед публикацией.
 # Результат: target/macos/Яндекс Музыка RS.app, yamusic-rs-<arch>.dmg и yamusic-rs-macos-<arch>.zip.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -34,6 +35,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+if [ "${VERIFY_RELEASE:-}" = true ] && { [ -z "${SIGN_IDENTITY:-}" ] || [ "$UNIVERSAL" != 1 ] || [ "$DMG" != 1 ]; }; then
+  echo "Для релиза нужны SIGN_IDENTITY, Universal и ZIP" >&2
+  exit 1
+fi
 if [ "$NO_BUILD" = 1 ]; then
   BUILD=0
 elif [ "$UNIVERSAL" = 1 ]; then
@@ -118,10 +123,35 @@ else
   codesign --force --deep --sign - "$APP"
 fi
 
+verify_release_zip() (
+  local dir app arch archs fingerprint pin
+  dir=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/yamusic-verify.XXXXXXXX")
+  trap 'rm -rf "$dir"' EXIT
+  ditto -x -k "$1" "$dir/unpacked"
+  app="$dir/unpacked/$(basename "$APP")"
+  codesign --verify --deep --strict --all-architectures "$app"
+  lipo "$app/Contents/MacOS/yamusic-rs" -verify_arch arm64 x86_64
+  archs=$(lipo -archs "$app/Contents/MacOS/yamusic-rs")
+  [ -n "$archs" ] || exit 1
+  pin=$(sed -nE 's/^const SIGN_CERT_SHA256: &str = "([a-f0-9]{64})";$/\1/p' src/platform/update.rs)
+  [[ $pin =~ ^[a-f0-9]{64}$ ]] || { echo "Не найден SHA-256 сертификата обновления" >&2; exit 1; }
+  for arch in $archs; do
+    codesign --display --arch "$arch" --extract-certificates="$dir/$arch-" "$app"
+    fingerprint=$(shasum -a 256 "$dir/$arch-0" | cut -d' ' -f1)
+    if [ "$fingerprint" != "$pin" ]; then
+      echo "SHA-256 сертификата $arch не совпадает с src/platform/update.rs" >&2
+      exit 1
+    fi
+  done
+)
+
 if [ "$DMG" = 1 ]; then
   ZIP="$OUT/yamusic-rs-macos-${ARCH}.zip"
   rm -f "$ZIP"
   ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+  if [ "${VERIFY_RELEASE:-}" = true ]; then
+    verify_release_zip "$ZIP"
+  fi
   STAGE="$OUT/dmg"
   DMG="$OUT/yamusic-rs-${ARCH}.dmg"
   rm -rf "$STAGE"

@@ -127,6 +127,20 @@ define_class!(
                 return;
             };
             let Some(&event) = ACTIONS.get(tag as usize) else { return };
+            if matches!(event, MediaEvent::Like) {
+                // Пункт Dock сохраняет подпись до закрытия меню, даже если трек уже сменился.
+                let dock = sender.downcast_ref::<NSMenuItem>().is_some();
+                let (current, _) = nowplaying::dock_state();
+                let valid = BAR.with(|bar| {
+                    let bar = bar.borrow();
+                    let Some(bar) = bar.as_ref() else { return false };
+                    let shown = if dock { &bar.dock_track } else { &bar.shown_track };
+                    shown.is_some() && shown == &current
+                });
+                if !valid {
+                    return;
+                }
+            }
             // На macOS 14+ кооперативная активация срабатывает только синхронно внутри клика.
             if matches!(event, MediaEvent::Raise) {
                 let app = NSApplication::sharedApplication(self.mtm());
@@ -240,6 +254,15 @@ impl SeekView {
             if position.duration <= 0.0 || (!start && bar.drag.get().is_none()) {
                 return None;
             }
+            // Между сменой трека в плеере и следующим обновлением панели проходит до 250 мс.
+            if finish {
+                let (current, _) = nowplaying::dock_state();
+                if !same_track(bar.shown_track.as_ref(), current.as_ref()) {
+                    bar.drag.set(None);
+                    bar.draw_position();
+                    return None;
+                }
+            }
             let seconds =
                 ((x - KNOB_RADIUS) / TRACK_WIDTH).clamp(0.0, 1.0) as f32 * position.duration;
             bar.drag.set((!finish).then_some(seconds));
@@ -257,6 +280,10 @@ impl SeekView {
     }
 }
 
+fn same_track(shown: Option<&(String, bool)>, current: Option<&(String, bool)>) -> bool {
+    matches!((shown, current), (Some((a, _)), Some((b, _))) if a == b)
+}
+
 #[derive(Clone, Copy)]
 struct Position {
     at: Instant,
@@ -269,6 +296,8 @@ struct MenuBar {
     item: Retained<NSStatusItem>,
     target: Retained<MenuTarget>,
     dock_menu: Option<Retained<NSMenu>>,
+    dock_track: Option<(String, bool)>,
+    shown_track: Option<(String, bool)>,
     popover: Retained<NSPopover>,
     actions: [Retained<ActionButton>; 2],
     on_event: std::rc::Rc<dyn Fn(MediaEvent)>,
@@ -648,6 +677,8 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
             item,
             target,
             dock_menu: None,
+            dock_track: None,
+            shown_track: None,
             popover,
             actions,
             on_event: std::rc::Rc::new(on_event),
@@ -672,11 +703,12 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
             shown_second: Cell::new(0),
         })
     });
-    update(None, "", false, false, None);
+    update(None, None, "", false, false, None);
     update_position(0.0, 0.0, false, true);
 }
 
 pub(super) fn update(
+    track_id: Option<&str>,
     title: Option<&str>,
     artist: &str,
     playing: bool,
@@ -684,8 +716,9 @@ pub(super) fn update(
     cover: Option<&NSImage>,
 ) {
     BAR.with(|bar| {
-        let bar = bar.borrow();
-        let Some(bar) = bar.as_ref() else { return };
+        let mut bar = bar.borrow_mut();
+        let Some(bar) = bar.as_mut() else { return };
+        bar.shown_track = track_id.map(|id| (id.to_owned(), liked));
         bar.title
             .setStringValue(&NSString::from_str(title.unwrap_or("Нет трека")));
         bar.artist.setStringValue(&NSString::from_str(artist));
@@ -741,10 +774,13 @@ pub(super) fn update_position(seconds: f32, duration: f32, playing: bool, track_
 }
 
 pub(super) fn dock_menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
-    let (has_track, playing, liked) = nowplaying::dock_state();
+    let (track, playing) = nowplaying::dock_state();
+    let has_track = track.is_some();
+    let liked = track.as_ref().is_some_and(|(_, liked)| *liked);
     BAR.with(|bar| {
         let mut bar = bar.borrow_mut();
         let bar = bar.as_mut()?;
+        bar.dock_track = track;
         let menu = bar.dock_menu.get_or_insert_with(|| {
             let menu = NSMenu::new(mtm);
             menu.setAutoenablesItems(false);
@@ -800,4 +836,14 @@ pub(super) fn remove() {
         }
         NSStatusBar::systemStatusBar().removeStatusItem(&bar.item);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn seek_requires_the_displayed_track_but_ignores_likes() {
+    let shown = (String::from("a"), false);
+    assert!(same_track(Some(&shown), Some(&(String::from("a"), true))));
+    assert!(!same_track(Some(&shown), Some(&(String::from("b"), false))));
+    assert!(!same_track(Some(&shown), None));
+    assert!(!same_track(None, None));
 }
