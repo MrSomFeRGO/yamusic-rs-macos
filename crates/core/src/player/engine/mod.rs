@@ -61,7 +61,7 @@ pub(super) struct Engine {
     audio: Option<(Output, Sink)>,
     playback: Arc<Playback>,
     last_pos: f32,
-    seek_target: Option<f64>,
+    seek_base: f32,
     fade_out: Arc<FadeOut>,
     fading: Option<Sink>,
     crossfade: Duration,
@@ -92,6 +92,7 @@ pub(super) struct Engine {
     prefetch: Option<(PrefetchKey, Audio)>,
     prefetching: Option<PrefetchKey>,
     prefetch_request: u64,
+    failed_prefetch: Option<PrefetchKey>,
     errors_in_row: u32,
     was_playing: bool,
     handled_seek: u64,
@@ -122,7 +123,7 @@ impl Engine {
             audio: None,
             playback: Arc::default(),
             last_pos: 0.0,
-            seek_target: None,
+            seek_base: 0.0,
             #[cfg(windows)]
             out_name: None,
             #[cfg(windows)]
@@ -148,6 +149,7 @@ impl Engine {
             prefetch: None,
             prefetching: None,
             prefetch_request: 0,
+            failed_prefetch: None,
             errors_in_row: 0,
             was_playing: false,
             handled_seek: 0,
@@ -257,7 +259,6 @@ impl Engine {
         };
         if !self.loaded || (self.audio.is_some() && !seeking) {
             self.last_pos = pos;
-            self.seek_target = None;
         }
         let upcoming = self.q.upcoming(30);
         let mut s = self.shared.lock().unwrap();
@@ -273,8 +274,13 @@ impl Engine {
     }
 
     fn tick(&mut self) {
+        if self.loaded && self.sink().is_some_and(Sink::empty) && self.playback.unapplied() {
+            // Источник успел закончиться до того, как микшер увидел перемотку.
+            if !self.restore_at(self.seek_base) {
+                self.reopen_output(self.last_pos, false);
+            }
+        }
         if self.loaded && self.audio.is_some() && self.playback.failed() {
-            self.seek_target = None;
             self.reopen_output(self.last_pos, false);
             self.error("Не удалось перемотать трек");
         }
@@ -316,7 +322,7 @@ impl Engine {
             (self.notify)();
             return;
         }
-        if self.loaded && !self.paused && self.sink().map(|s| s.empty()).unwrap_or(false) {
+        if self.loaded && !self.paused && self.sink().is_some_and(Sink::empty) && !self.playback.unapplied() {
             self.finish_track();
             self.sync();
             (self.notify)();
@@ -358,7 +364,7 @@ impl Engine {
 
     fn replay(&mut self) -> bool {
         let Some(buf) = self.current_buf.clone() else { return false };
-        let Ok(src) = Decoded::open(buf.reader()) else { return false };
+        let Ok(src) = Decoded::from_buf(&buf, false) else { return false };
         let src = self.source(src, Duration::ZERO);
         let Some(sink) = self.track_sink() else { return false };
         sink.append(src);
@@ -497,6 +503,10 @@ impl Engine {
                     }
                     return;
                 }
+                let res = res.and_then(|audio| match audio.0.error() {
+                    Some(e) => Err(e),
+                    None => Ok(audio),
+                });
                 match res {
                     Ok(b) if waiting => self.play_loaded(b),
                     Ok(b) => self.prefetch = Some((key, b)),
@@ -504,6 +514,8 @@ impl Engine {
                         log(format!("prefetch {id}: {e}"));
                         if waiting {
                             self.start_download();
+                        } else {
+                            self.failed_prefetch = Some(key);
                         }
                     }
                 }
@@ -530,14 +542,10 @@ impl Engine {
             l.seek = true;
         }
         self.fading = None;
-        if let Some(s) = self.sink() {
-            if let Err(e) = s.try_seek(Duration::from_secs_f32(sec)) {
-                log(format!("не удалось перемотать трек: {e:?}"));
-                return false;
-            }
-            self.seek_target = Some(f64::from(sec));
+        if self.audio.is_some() {
+            self.seek_base = sec;
+            let _ = self.playback.request(Duration::from_secs_f32(sec));
         } else if self.held_pos.is_some() {
-            self.seek_target = None;
             self.held_pos = Some(sec);
         } else {
             return false;

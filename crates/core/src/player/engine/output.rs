@@ -69,24 +69,22 @@ pub(super) const NO_OUTPUT: &str = "Не открылся звуковой вы�
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(super) const NO_OUTPUT: &str = "Не открылся звуковой выход по умолчанию. Для PipeWire нужен pipewire-alsa";
 
-/// Сколько позиция может стоять на месте у играющего скачанного трека.
+/// Сколько могут стоять часы выхода при воспроизведении.
 const STALL_LIMIT: Duration = Duration::from_secs(3);
 
 /// Если выход снова сломался быстрее этого, не переоткрываем его, а ставим паузу до Play.
 const BROKEN_AGAIN: Duration = Duration::from_secs(30);
 
-fn music_position(pos: Duration, silent_frames: u64, rate: u32) -> f32 {
-    (pos.as_secs_f64() - silent_frames as f64 / f64::from(rate)).max(0.0) as f32
+fn music_position(pos: Duration, skipped: u64, rate: u32) -> f32 {
+    (pos.as_secs_f64() - skipped as f64 / f64::from(rate)).max(0.0) as f32
 }
 
-// После естественного конца clear() оставляет в rodio позицию предыдущего трека
-// до первого чтения нового источника. У нового Sink свой счётчик на том же выходе.
+// clear() ждёт колбэка, а он может уже не работать. У нового Sink свой счётчик позиции.
 pub(super) fn prepare_sink(sink: &mut Sink, create: impl FnOnce() -> Sink) {
-    sink.clear();
-    if !sink.get_pos().is_zero() {
+    if !sink.empty() || !sink.get_pos().is_zero() {
         *sink = create();
-        sink.pause();
     }
+    sink.pause();
 }
 
 impl Engine {
@@ -139,11 +137,13 @@ impl Engine {
     pub(super) fn source(&mut self, src: Decoded, fade_in: Duration) -> impl rodio::Source<Item = f32> + Send + 'static {
         self.fade_out = Arc::default();
         let rate = self.audio.as_ref().map_or_else(|| src.sample_rate(), |(out, _)| out.sample_rate());
+        let control = src.control.clone();
         let eq = Eq::new(src, self.eq.clone());
-        let ahead = Ahead::new(eq, rate);
+        let ahead = Ahead::with_control(eq, rate, control);
         self.playback = ahead.playback.clone();
+        self.stall = (0.0, Instant::now());
         self.last_pos = 0.0;
-        self.seek_target = None;
+        self.seek_base = 0.0;
         Fade::new(ahead, fade_in, self.fade_out.clone())
     }
 
@@ -151,14 +151,14 @@ impl Engine {
         if self.crossfade.is_zero() || !self.loaded || self.paused || self.fading.is_some() || self.q.repeat == Repeat::One {
             return false;
         }
-        if self.playback.seeking() {
+        if self.playback.seeking() || self.playback.unapplied() {
             return false;
         }
         if self.current_buf.as_ref().is_some_and(|buf| !buf.done() || buf.error().is_some()) {
             return false;
         }
         let next_ready = match (self.q.queue.front(), &self.prefetch) {
-            (Some(next), Some((key, _))) => key.matches(&next.id),
+            (Some(next), Some((key, (buf, ..)))) => key.matches(&next.id) && buf.error().is_none(),
             _ => false,
         };
         let fade = self.crossfade.as_secs_f32();
@@ -179,13 +179,13 @@ impl Engine {
     pub(super) fn pos(&self) -> f32 {
         let Some((out, sink)) = &self.audio else { return self.held_pos.unwrap_or(0.0) };
         // Пока декодер ждёт данные, возвращаем сохранённую цель перемотки.
-        if self.playback.seeking() {
-            if self.playback.failed() {
-                return self.last_pos;
-            }
-            return self.seek_target.unwrap_or(f64::from(self.last_pos)) as f32;
+        if self.playback.failed() {
+            return self.last_pos;
         }
-        music_position(sink.get_pos(), self.playback.silence.load(Ordering::Relaxed), out.sample_rate())
+        if self.playback.seeking() || self.playback.unapplied() {
+            return self.seek_base;
+        }
+        self.seek_base + music_position(sink.get_pos(), self.playback.skipped.load(Ordering::Relaxed), out.sample_rate())
     }
 
     #[cfg(windows)]
@@ -204,21 +204,23 @@ impl Engine {
     }
 
     pub(super) fn check_stall(&mut self) {
-        let pos = self.pos();
-        let playing = self.loaded
-            && !self.paused
-            && !self.playback.seeking()
-            && self.current_buf.as_ref().is_some_and(|b| b.done())
-            && self.sink().is_some_and(|s| !s.empty());
-        if !playing || pos != self.stall.0 {
-            self.stall = (pos, Instant::now());
+        // Даже в ожидании сети выход должен читать тишину. Часы Sink при этом идут.
+        let Some(sink) = self.sink() else { return };
+        let clock = if self.current_buf.as_ref().is_some_and(|b| b.done()) && !self.playback.seeking() {
+            self.pos()
+        } else {
+            sink.get_pos().as_secs_f32()
+        };
+        if !self.loaded || self.paused || sink.empty() || clock != self.stall.0 {
+            self.stall = (clock, Instant::now());
             return;
         }
         if self.stall.1.elapsed() < STALL_LIMIT {
             return;
         }
+        let pos = self.pos();
         log(format!("звук встал на {pos:.1} с, выход переоткрывается"));
-        self.stall = (pos, Instant::now());
+        self.stall = (clock, Instant::now());
         self.reopen_output(pos, true);
     }
 
@@ -234,9 +236,10 @@ impl Engine {
     }
 
     pub(super) fn reopen_output(&mut self, pos: f32, available: bool) {
+        self.playback.close();
         self.audio = None;
         self.fading = None;
-        self.seek_target = None;
+        self.seek_base = 0.0;
         #[cfg(windows)]
         {
             self.out_name = None;
@@ -259,9 +262,9 @@ impl Engine {
     }
 
     pub(super) fn restore_at(&mut self, pos: f32) -> bool {
-        self.seek_target = None;
+        self.seek_base = 0.0;
         let Some(buf) = self.current_buf.clone() else { return false };
-        let Ok(src) = Decoded::open(buf.reader()) else { return false };
+        let Ok(src) = Decoded::from_buf(&buf, false) else { return false };
         if !self.ensure_audio() {
             return false;
         }
@@ -270,36 +273,32 @@ impl Engine {
         if pos > 0.0 {
             self.last_pos = last_pos;
         }
-        let (vol, paused) = (self.gain(), self.paused);
-        let Some(sink) = self.sink() else { return false };
-        sink.pause();
-        sink.set_volume(vol);
-        sink.append(src);
-        if pos > 0.0 {
-            if let Err(e) = sink.try_seek(Duration::from_secs_f32(pos)) {
-                log(format!("не удалось перемотать трек: {e:?}"));
-                self.audio = None;
-                return false;
-            }
+        if pos > 0.0 && self.playback.request(Duration::from_secs_f32(pos)).is_err() {
+            self.audio = None;
+            return false;
         }
+        let paused = self.paused;
+        let Some(sink) = self.track_sink() else { return false };
+        sink.append(src);
         if !paused {
             sink.play();
         }
-        if pos > 0.0 {
-            self.seek_target = Some(f64::from(pos));
-        }
+        self.seek_base = pos;
         self.held_pos = None;
         true
     }
 
     pub(super) fn stop_audio(&mut self) {
-        if let Some(s) = self.sink() {
-            s.clear();
+        if self.fade_in.is_zero() {
+            self.playback.close();
+        }
+        if let Some((out, sink)) = &mut self.audio {
+            prepare_sink(sink, || out.sink());
         }
         self.fading = None;
         self.loaded = false;
         self.held_pos = None;
-        self.seek_target = None;
+        self.seek_base = 0.0;
     }
 
     /// Закрыть звуковую карту. Пока поток cpal жив, колбэк пишет нули: на чистом ALSA
@@ -314,7 +313,8 @@ impl Engine {
                 self.last_pos = pos;
             }
         }
-        self.seek_target = None;
+        self.playback.close();
+        self.seek_base = 0.0;
         self.audio = None;
         self.fading = None;
     }
@@ -332,11 +332,11 @@ fn position_excludes_underrun_until_seek() {
     let playback = ahead.playback.clone();
     let mut tracked = ahead.track_position();
     assert_eq!(tracked.by_ref().take(960).count(), 960);
-    let silence = playback.silence.load(Ordering::Relaxed);
+    let silence = playback.skipped.load(Ordering::Relaxed);
     assert_eq!(silence, 480);
     assert_eq!(music_position(tracked.get_pos(), silence, 48_000), 0.0);
     assert_eq!(music_position(Duration::from_millis(110), silence, 48_000), 0.1);
     tracked.try_seek(Duration::from_millis(50)).unwrap();
-    assert_eq!(music_position(tracked.get_pos(), playback.silence.load(Ordering::Relaxed), 48_000), 0.05);
+    assert_eq!(music_position(tracked.get_pos(), playback.skipped.load(Ordering::Relaxed), 48_000), 0.05);
     release.send(()).unwrap();
 }

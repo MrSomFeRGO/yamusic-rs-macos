@@ -2,8 +2,8 @@
 //! трек и позицию. По нему приложение продолжает с того места, где остановились здесь или в
 //! другом клиенте.
 
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tungstenite::client::IntoClientRequest;
@@ -294,16 +294,30 @@ fn open(url: &str, token: &str, protocol: &Value) -> Res<Socket> {
     h.insert("Authorization", header(format!("OAuth {token}"))?);
     let uri = req.uri();
     let host = uri.host().ok_or("ynison: нет хоста")?;
-    let addr = (host, uri.port_u16().unwrap_or(443))
-        .to_socket_addrs()
-        .map_err(|e| format!("ynison: {e}"))?
-        .next()
-        .ok_or("ynison: адрес не найден")?;
-    let tcp = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|e| format!("ynison: {e}"))?;
+    let addresses = (host, uri.port_u16().unwrap_or(443)).to_socket_addrs().map_err(|e| format!("ynison: {e}"))?;
+    let tcp = connect_tcp(addresses)?;
     tcp.set_read_timeout(Some(TIMEOUT)).map_err(|e| format!("ynison: {e}"))?;
     tcp.set_write_timeout(Some(TIMEOUT)).map_err(|e| format!("ynison: {e}"))?;
     let (ws, _) = tungstenite::client_tls_with_config(req, tcp, None, None).map_err(|e| format!("ynison: {e}"))?;
     Ok(ws)
+}
+
+fn connect_tcp(addresses: impl ExactSizeIterator<Item = SocketAddr>) -> Res<TcpStream> {
+    // Оставляем время другим адресам, если первый недоступен по IPv6.
+    let deadline = Instant::now() + TIMEOUT;
+    let count = addresses.len();
+    let mut error = "ynison: адрес не найден".to_owned();
+    for (i, addr) in addresses.enumerate() {
+        let timeout = deadline.saturating_duration_since(Instant::now()) / (count - i) as u32;
+        if timeout.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => error = format!("ynison: {e}"),
+        }
+    }
+    Err(error)
 }
 
 fn send_json(ws: &mut Socket, msg: Value) -> Res<()> {
@@ -460,7 +474,12 @@ fn parse(state: &Value) -> Option<Playing> {
     let is_track = |p: &Value| p.get("playable_type").and_then(Value::as_str) == Some("TRACK");
     if !is_track(entries.get(selected)?) { return None; }
     let index = entries[..selected].iter().filter(|p| is_track(p)).count();
-    let track_ids: Vec<_> = entries.iter().filter(|p| is_track(p)).map(|p| str_at(p, "playable_id")).collect();
+    let mut track_ids: Vec<_> = entries.iter().filter(|p| is_track(p)).map(|p| str_at(p, "playable_id")).collect();
+    if let Some(next) = queue.pointer("/queue/wave_queue/recommended_playable_list").and_then(Value::as_array) {
+        // В playable_list уже есть обложка первой рекомендации.
+        let skip = usize::from(entries.len() > selected + 1 && entries.last() == next.first());
+        track_ids.extend(next.iter().skip(skip).filter(|p| is_track(p)).map(|p| str_at(p, "playable_id")));
+    }
     let repeat = match queue.pointer("/options/repeat_mode").and_then(Value::as_str) {
         Some("ONE") => Repeat::One,
         Some("ALL") => Repeat::All,
@@ -481,6 +500,27 @@ fn parse(state: &Value) -> Option<Playing> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tcp_tries_the_next_address() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut refused = addr;
+        refused.set_port(0);
+        let tcp = super::connect_tcp([refused, addr].into_iter()).unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn wave_recommendations_do_not_duplicate_the_cover() {
+        let track = |id| serde_json::json!({"playable_type":"TRACK", "playable_id":id});
+        let state = serde_json::json!({"player_state": {"status": {}, "player_queue": {
+            "entity_type":"RADIO", "current_playable_index":0,
+            "playable_list":[track("1"), track("2")],
+            "queue":{"wave_queue":{"recommended_playable_list":[track("2"), track("3")]}}
+        }}});
+        assert_eq!(super::parse(&state).unwrap().track_ids, ["1", "2", "3"]);
+    }
+
     #[test]
     fn shuffle_requires_a_permutation() {
         for order in [[0, 0], [1, 2], [0, -1]] {

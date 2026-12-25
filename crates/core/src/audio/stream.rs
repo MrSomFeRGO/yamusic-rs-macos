@@ -3,14 +3,11 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use reqwest::blocking::Response;
-
-/// Сколько ждать следующих байтов, прежде чем считать загрузку оборвавшейся. Дольше, чем
-/// загрузчик тратит на все попытки переподключиться.
-const STALL: Duration = Duration::from_secs(90);
 
 /// Сколько раз подряд переподключаться, если байты после этого так и не пошли.
 const RETRIES: u32 = 4;
@@ -173,7 +170,7 @@ impl Buf {
     }
 
     pub fn reader(self: &Arc<Self>) -> Reader {
-        Reader { buf: self.clone(), pos: 0 }
+        Reader { buf: self.clone(), pos: 0, control: Arc::new(ReadControl { buf: Arc::downgrade(self), ..Default::default() }) }
     }
 
     pub(crate) fn error(&self) -> Option<String> {
@@ -183,19 +180,6 @@ impl Buf {
     /// Загрузка закончилась, успешно или нет.
     pub fn done(&self) -> bool {
         self.state.lock().unwrap().done
-    }
-
-    /// Ждёт, пока придёт больше `pos` байтов или загрузка закончится.
-    fn wait_past(&self, pos: u64) -> io::Result<MutexGuard<'_, State>> {
-        let mut st = self.state.lock().unwrap();
-        while st.have <= pos && !st.done {
-            let (next, t) = self.cv.wait_timeout(st, STALL).unwrap();
-            st = next;
-            if t.timed_out() && st.have <= pos && !st.done {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "трек перестал загружаться"));
-            }
-        }
-        Ok(st)
     }
 }
 
@@ -272,16 +256,56 @@ fn read_at(f: &File, out: &mut [u8], at: u64) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_read(f, out, at)
 }
 
+/// У каждого читателя своё поколение, даже при повторном открытии того же файла.
+#[derive(Default)]
+pub(crate) struct ReadControl {
+    buf: Weak<Buf>,
+    pub closed: AtomicBool,
+    pub requested: AtomicU64,
+    pub active: AtomicU64,
+}
+
+impl ReadControl {
+    pub fn wake(&self) {
+        if let Some(buf) = self.buf.upgrade() {
+            // Не теряем уведомление между проверкой поколения и засыпанием.
+            let _guard = buf.state.lock().unwrap();
+            buf.cv.notify_all();
+        }
+    }
+
+    pub fn byte_len(&self) -> Option<u64> {
+        let buf = self.buf.upgrade()?;
+        let st = buf.state.lock().unwrap();
+        st.len.or((st.done && st.err.is_none()).then_some(st.have))
+    }
+}
+
 pub struct Reader {
     buf: Arc<Buf>,
     pos: u64,
+    pub(crate) control: Arc<ReadControl>,
+}
+
+impl Reader {
+    fn wait_past(&self, pos: u64) -> io::Result<MutexGuard<'_, State>> {
+        let mut st = self.buf.state.lock().unwrap();
+        // Сроки запросов и число попыток ограничивает загрузчик. Только он ставит err.
+        while st.have <= pos && !st.done {
+            if self.control.closed.load(Ordering::Acquire)
+                || self.control.requested.load(Ordering::Acquire) != self.control.active.load(Ordering::Relaxed)
+            {
+                return Err(io::Error::other("чтение отменено"));
+            }
+            st = self.buf.cv.wait(st).unwrap();
+        }
+        Ok(st)
+    }
 }
 
 impl Read for Reader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let st = self.buf.wait_past(self.pos).inspect_err(|e| {
-            self.buf.state.lock().unwrap().err.get_or_insert_with(|| e.to_string());
-        })?;
+        let st = self.wait_past(self.pos)?;
         let have = st.have;
         if self.pos >= have {
             return match &st.err {
@@ -309,7 +333,7 @@ impl Seek for Reader {
                 };
                 let len = match len {
                     Some(n) => n,
-                    None => self.buf.wait_past(u64::MAX)?.have,
+                    None => self.wait_past(u64::MAX)?.have,
                 };
                 len.checked_add_signed(d)
             }
@@ -371,6 +395,53 @@ mod tests {
         let mut all = Vec::new();
         buf.reader().read_to_end(&mut all).unwrap();
         assert_eq!(all, b"abcdef");
+    }
+
+    #[test]
+    fn seek_and_close_cancel_only_the_waiting_reader() {
+        use crate::audio::{ahead::Ahead, decode::Decoded};
+        use std::time::Instant;
+
+        let bytes = include_bytes!("../../tests/fixtures/flac24.m4a");
+        let buf = Arc::new(Buf::new().unwrap());
+        buf.state.lock().unwrap().len = Some(bytes.len() as u64);
+        // В файле есть заголовок и первые два пакета. Третий начинается с байта 3177.
+        push(&buf, &bytes[..3177], false);
+        let src = Decoded::from_buf(&buf, true).unwrap();
+        let control = src.control.clone();
+        let ahead = Ahead::with_control(src, 48_000, control.clone());
+        let wait = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !ready() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        ahead.playback.request(Duration::from_millis(220)).unwrap();
+        wait(&|| control.active.load(Ordering::Acquire) == 1);
+        ahead.playback.request(Duration::from_millis(10)).unwrap();
+        wait(&|| !ahead.playback.seeking() || ahead.playback.failed());
+        assert!(!ahead.playback.failed());
+        ahead.playback.request(Duration::from_millis(220)).unwrap();
+        wait(&|| control.active.load(Ordering::Acquire) == 3);
+        drop(ahead);
+        wait(&|| Arc::strong_count(&buf) == 1);
+        push(&buf, &bytes[3177..], true);
+        assert!(buf.error().is_none());
+        let mut all = Vec::new();
+        buf.reader().read_to_end(&mut all).unwrap();
+        assert_eq!(all, bytes.as_slice());
+    }
+
+    #[test]
+    fn failed_range_after_mp4_seek_is_not_eof() {
+        use crate::audio::decode::Decoded;
+        use rodio::Source;
+        let bytes = include_bytes!("../../tests/fixtures/flac24.m4a");
+        let buf = Buf::from_bytes(&bytes[..3177]);
+        let mut src = Decoded::from_buf(&buf, true).unwrap();
+        buf.state.lock().unwrap().err = Some("обрыв".into());
+        assert!(src.try_seek(Duration::from_millis(220)).is_err());
     }
 
     #[test]

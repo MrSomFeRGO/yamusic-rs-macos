@@ -9,9 +9,11 @@ use rubato::{Async, FixedAsync, Indexing, SincInterpolationParameters, WindowFun
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
+
+use super::stream::ReadControl;
 
 /// Сэмплов в одной порции.
 const CHUNK: usize = 1024;
@@ -22,7 +24,11 @@ const AHEAD: Duration = Duration::from_millis(600);
 /// Состояние одного источника. У затухающего трека оно остаётся своим.
 #[derive(Default)]
 pub(crate) struct Playback {
-    pub silence: AtomicU64,
+    /// Кадры до последней перемотки и тишина после неё. Часы Sink идут непрерывно.
+    pub skipped: AtomicU64,
+    applied: AtomicU64,
+    control: Arc<ReadControl>,
+    requests: Weak<Sender<(u64, Duration)>>,
     /// Номер ожидаемой перемотки, 0 после успеха или FAILED при ошибке.
     seek: AtomicU64,
 }
@@ -30,6 +36,27 @@ pub(crate) struct Playback {
 const FAILED: u64 = u64::MAX;
 
 impl Playback {
+    pub fn request(&self, pos: Duration) -> Result<(), SeekError> {
+        let id = self.control.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        self.seek.store(id, Ordering::Release);
+        if self.requests.upgrade().is_none_or(|tx| tx.send((id, pos)).is_err()) {
+            self.seek.store(FAILED, Ordering::Release);
+            return Err(SeekError::Other(Box::new(std::io::Error::other("поток декодирования остановлен"))));
+        }
+        self.control.wake();
+        Ok(())
+    }
+
+    pub fn close(&self) {
+        if !self.control.closed.swap(true, Ordering::AcqRel) {
+            self.control.wake();
+        }
+    }
+
+    pub fn unapplied(&self) -> bool {
+        self.applied.load(Ordering::Acquire) != self.control.requested.load(Ordering::Acquire)
+    }
+
     pub fn seeking(&self) -> bool {
         self.seek.load(Ordering::Acquire) != 0
     }
@@ -42,7 +69,9 @@ impl Playback {
 pub struct Ahead<S> {
     source: PhantomData<S>,
     pub(crate) playback: Arc<Playback>,
-    seek: Sender<(u64, Duration)>,
+    // Закрытие источника закрывает канал, даже если движок ещё держит Playback.
+    _requests: Arc<Sender<(u64, Duration)>>,
+    played: u64,
     gen: u64,
     rx: Receiver<(u64, Vec<f32>)>,
     chunk: Vec<f32>,
@@ -56,12 +85,17 @@ pub struct Ahead<S> {
 
 impl<S: Source<Item = f32> + Send + 'static> Ahead<S> {
     pub fn new(inner: S, output_rate: u32) -> Self {
+        Self::with_control(inner, output_rate, Arc::default())
+    }
+
+    pub(crate) fn with_control(inner: S, output_rate: u32, control: Arc<ReadControl>) -> Self {
         let (channels, total) = (inner.channels(), inner.total_duration());
         let chunk_len = CHUNK.next_multiple_of(channels.max(1) as usize);
         let per_sec = output_rate as usize * channels.max(1) as usize;
         let (tx, rx) = sync_channel((per_sec * AHEAD.as_millis() as usize / 1000 / chunk_len).max(2));
         let (seek, requests) = channel();
-        let playback = Arc::new(Playback::default());
+        let seek = Arc::new(seek);
+        let playback = Arc::new(Playback { control, requests: Arc::downgrade(&seek), ..Default::default() });
         let state = playback.clone();
         // Очередь rodio делит бесконечный источник на короткие кадры. Пересчитываем
         // частоту до очереди, чтобы микшер не сбрасывал фазу на каждой границе.
@@ -79,7 +113,11 @@ impl<S: Source<Item = f32> + Send + 'static> Ahead<S> {
                             continue;
                         }
                         gen = id;
+                        state.control.active.store(id, Ordering::Relaxed);
                         let result = resampler.seek(pos);
+                        if state.control.closed.load(Ordering::Acquire) {
+                            return;
+                        }
                         let status = if result.is_ok() { 0 } else { FAILED };
                         if state.seek.compare_exchange(id, status, Ordering::AcqRel, Ordering::Acquire).is_err() {
                             continue;
@@ -94,28 +132,44 @@ impl<S: Source<Item = f32> + Send + 'static> Ahead<S> {
                     }
                     let chunk = resampler.by_ref().take(chunk_len).collect::<Vec<_>>();
                     end = chunk.is_empty();
-                    if tx.send((gen, chunk)).is_err() {
+                    if state.control.closed.load(Ordering::Acquire) || tx.send((gen, chunk)).is_err() {
                         return;
                     }
                 }
             })
             .expect("поток декодирования");
         Ahead {
-            source: PhantomData, playback, seek, gen: 0, rx, chunk: Vec::new(), at: 0,
+            source: PhantomData, playback, _requests: seek, played: 0, gen: 0, rx, chunk: Vec::new(), at: 0,
             silence_left: 0, ended: false, channels, rate: output_rate, total,
         }
     }
 }
 
+impl<S> Drop for Ahead<S> {
+    fn drop(&mut self) {
+        self.playback.close();
+    }
+}
+
 impl<S> Ahead<S> {
     fn refill(&mut self) {
+        self.played += self.at as u64 / u64::from(self.channels.max(1));
+        self.at = 0;
+        self.chunk.clear();
         loop {
-            match self.rx.try_recv() {
+            let next = self.rx.try_recv();
+            let id = self.playback.control.requested.load(Ordering::Acquire);
+            if self.gen != id {
+                self.gen = id;
+                self.playback.skipped.fetch_add(self.played, Ordering::Relaxed);
+                self.played = 0;
+                self.playback.applied.store(id, Ordering::Release);
+            }
+            match next {
                 Ok((gen, _)) if gen != self.gen => continue,
                 Ok((_, chunk)) => {
                     self.ended = chunk.is_empty();
                     self.chunk = chunk;
-                    self.at = 0;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => self.ended = true,
@@ -145,7 +199,7 @@ impl<S> Iterator for Ahead<S> {
         }
         // Даже если порция придёт между левым и правым каналами, завершаем кадр тишины.
         self.silence_left = self.channels.saturating_sub(1);
-        self.playback.silence.fetch_add(1, Ordering::Relaxed);
+        self.playback.skipped.fetch_add(1, Ordering::Relaxed);
         Some(0.0)
     }
 }
@@ -168,18 +222,12 @@ impl<S: Source<Item = f32>> Source for Ahead<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        // rodio вызывает try_seek в колбэке вывода. Саму перемотку и ожидание сети
-        // оставляем декодеру, результат последнего запроса проверит движок.
-        self.gen += 1;
-        self.playback.seek.store(self.gen, Ordering::Release);
-        if self.seek.send((self.gen, pos)).is_err() {
-            self.playback.seek.store(FAILED, Ordering::Release);
-            return Err(SeekError::Other(Box::new(std::io::Error::other("поток декодирования остановлен"))));
-        }
+        self.playback.request(pos)?;
+        self.played = 0;
         self.chunk.clear();
         self.at = 0;
         self.silence_left = 0;
-        self.playback.silence.store(0, Ordering::Relaxed);
+        self.playback.skipped.store(0, Ordering::Relaxed);
         self.ended = false;
         // На паузе next() не вызывается, а декодер может ждать места в полной очереди.
         self.refill();
@@ -644,7 +692,32 @@ mod tests {
         assert_eq!(source.next(), Some(0.0));
         assert_eq!(source.next(), Some(0.5));
         assert_eq!(source.next(), Some(-0.5));
-        assert_eq!(source.playback.silence.load(Ordering::Relaxed), 1);
+        assert_eq!(source.playback.skipped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn direct_seek_excludes_old_frames_and_underruns_from_the_clock() {
+        let samples = rodio::buffer::SamplesBuffer::new(1, 1024, vec![0.5_f32; CHUNK * 4]);
+        let mut source = Ahead::new(samples, 1024);
+        let playback = source.playback.clone();
+        let mut frames = 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for second in 0..=2 {
+            loop {
+                assert!(Instant::now() < deadline);
+                frames += 1;
+                if source.next() == Some(0.5) {
+                    break;
+                }
+                thread::yield_now();
+            }
+            assert_eq!(frames - playback.skipped.load(Ordering::Relaxed), 1);
+            if second == 2 { break; }
+            playback.request(Duration::from_secs(second + 1)).unwrap();
+            // Звуковой поток заканчивает уже начатую порцию.
+            assert_eq!(source.by_ref().take(CHUNK - 1).count(), CHUNK - 1);
+            frames += CHUNK as u64 - 1;
+        }
     }
 
     #[test]

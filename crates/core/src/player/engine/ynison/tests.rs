@@ -96,7 +96,7 @@ fn transition_publishes_one_consistent_snapshot_before_the_mixer_reads() {
         e.paused = false;
         assert!(e.pos() > 108.0);
         let buf = Buf::from_bytes(include_bytes!("../../../../tests/fixtures/silence.mp3"));
-        let audio = || (buf.clone(), Decoded::open(buf.reader()).unwrap(), "MP3".into());
+        let audio = || (buf.clone(), Decoded::from_buf(&buf, false).unwrap(), "MP3".into());
         e.current_buf = Some(buf.clone());
         if mode != Mode::Auto {
             e.prefetch = Some((PrefetchKey::current("2"), audio()));
@@ -138,36 +138,48 @@ fn transition_publishes_one_consistent_snapshot_before_the_mixer_reads() {
 
 #[test]
 fn restored_position_survives_starting_the_next_source() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let mut e = engine();
     e.cmd(Cmd::PlayList { source: source(), tracks: vec![track(1), track(2)], start: 0, after: After::Loop });
     e.cmd(Cmd::Next);
     e.resume_at = Some(("2".into(), 1.5));
-    let (out, mut samples) = Output::for_test();
+    let (out, _samples) = Output::for_test();
     let sink = out.sink();
     e.audio = Some((out, sink));
     let (session, updates, _events) = Session::channel();
     e.ynison.session = Some(session);
     let buf = Buf::from_bytes(&include_bytes!("../../../../tests/fixtures/silence.mp3").repeat(100));
-    let src = Decoded::open(buf.reader()).unwrap();
-    // try_seek ждёт подтверждения от микшера. Воспроизведение остаётся на паузе.
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
-                samples.next();
-            }
-        });
-        e.play_loaded((buf, src, "MP3".into()));
-        done.store(true, Ordering::Relaxed);
-    });
+    let src = Decoded::from_buf(&buf, false).unwrap();
+    // Микшер ещё не читал источник. Публикация не должна ждать его колбэка.
+    e.play_loaded((buf, src, "MP3".into()));
     let (_, Update::Queue(now)) = updates.try_recv().unwrap() else { panic!() };
     assert_eq!(now.index, 1);
     assert_eq!(now.tracks[now.index].id, "2");
     assert!(now.playback.paused);
     assert_eq!(now.playback.progress_ms, 1500);
+}
+
+#[test]
+fn seek_after_eof_reopens_the_same_track_without_waiting_for_the_mixer() {
+    let mut e = engine();
+    let (out, _mixer) = Output::for_test();
+    let (sink, mut samples) = Sink::new_idle();
+    sink.append(SamplesBuffer::new(1, 1000, vec![0.5_f32; 100]));
+    for _ in 0..200 {
+        samples.next();
+    }
+    assert!(sink.empty());
+    e.audio = Some((out, sink));
+    e.q.current = Some(track(1));
+    e.current_buf = Some(Buf::from_bytes(include_bytes!("../../../../tests/fixtures/native.flac")));
+    e.loaded = true;
+    e.paused = false;
+    e.cmd(Cmd::Seek(0.05));
+    e.tick();
+    assert!(!e.sink().unwrap().empty());
+    assert_eq!(e.pos(), 0.05);
+    assert!(e.q.history.is_empty());
+    e.stop_audio();
+    assert!(e.sink().unwrap().empty());
 }
 
 #[test]
@@ -337,4 +349,52 @@ fn remote_pause_and_handoff_do_not_echo_or_write_on_leave() {
     assert!(e.paused && e.ynison.session.is_none());
     e.leave(mpsc::channel().0);
     assert!(updates.try_recv().is_err());
+}
+
+#[test]
+fn queue_edits_keep_the_position_of_the_same_occurrence() {
+    let mut e = engine();
+    e.cmd(Cmd::PlayList { source: source(), tracks: vec![track(1), track(2), track(1)], start: 0, after: After::Loop });
+    e.loaded = true;
+    e.held_pos = Some(40.0);
+    let now = e.ynison_now().unwrap();
+    let mut p = Playing {
+        entity_type: "ALBUM".into(), entity_id: "5".into(), track_ids: vec!["1".into(), "2".into(), "1".into()],
+        shuffle_indices: Some(vec![0, 2, 1]), progress_ms: 5000, index: 2, ..Playing::default()
+    };
+    keep_local_status(&now, &mut p);
+    assert_eq!(p.progress_ms, 5000);
+    p.index = 0;
+    keep_local_status(&now, &mut p);
+    assert_eq!(p.progress_ms, 40_000);
+    assert!(p.paused);
+}
+
+#[test]
+fn local_changes_during_remote_load_are_published_once() {
+    for cmd in [None, Some(Cmd::PlayPause), Some(Cmd::Repeat(Repeat::All))] {
+        let mut e = engine();
+        let (session, updates, _events) = Session::channel();
+        e.ynison.session = Some(session);
+        e.q.current = Some(track(1));
+        e.ynison.remote_load = Some((e.gen, false));
+        let pause = matches!(cmd, Some(Cmd::PlayPause));
+        e.paused = !pause;
+        let repeat = matches!(cmd, Some(Cmd::Repeat(_)));
+        if let Some(cmd) = cmd {
+            e.cmd(cmd);
+        }
+        assert!(updates.try_recv().is_err());
+        let buf = Buf::from_bytes(include_bytes!("../../../../tests/fixtures/silence.mp3"));
+        let src = Decoded::from_buf(&buf, false).unwrap();
+        e.play_loaded((buf, src, "MP3".into()));
+        if repeat {
+            let (_, Update::Queue(now)) = updates.try_recv().unwrap() else { panic!() };
+            assert!(now.playback.paused);
+            assert_eq!(now.repeat, Repeat::All);
+        } else if pause {
+            assert!(matches!(updates.try_recv(), Ok((_, Update::Status(Playback { paused: true, .. })))));
+        }
+        assert!(updates.try_recv().is_err());
+    }
 }

@@ -2,7 +2,7 @@
 //!
 //! Декодер rodio не открывает MP4 (паника «Seek errors should not occur during
 //! initialization»): поток с перемоткой symphonia открывает, только зная длину файла, а rodio
-//! её не передаёт. Lossless Яндекс отдаёт только как `flac-mp4`, поэтому свой декодер. Сэмплы
+//! её не передаёт. Lossless Яндекс отдаёт и как `flac-mp4`, поэтому свой декодер. Сэмплы
 //! идут в f32 как есть: в 16 битах, как у rodio, lossless в 24 бита терял бы младшие биты ещё до
 //! эквалайзера.
 
@@ -20,6 +20,8 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use super::stream::{Buf, ReadControl};
+
 /// Сколько битых пакетов подряд пропустить, прежде чем считать трек оборвавшимся (как у rodio).
 const MAX_DECODE_RETRIES: usize = 3;
 
@@ -30,6 +32,7 @@ const MAX_DECODE_RETRIES: usize = 3;
 struct Input<R> {
     inner: R,
     seekable: Arc<AtomicBool>,
+    control: Arc<ReadControl>,
 }
 
 impl<R: Read> Read for Input<R> {
@@ -50,11 +53,12 @@ impl<R: Read + Seek + Send + Sync> MediaSource for Input<R> {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        None
+        if self.is_seekable() { self.control.byte_len() } else { None }
     }
 }
 
 pub struct Decoded {
+    pub(crate) control: Arc<ReadControl>,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track: u32,
@@ -67,12 +71,18 @@ pub struct Decoded {
 impl Decoded {
     /// Формат определяется по первым байтам, как у rodio.
     pub fn open<R: Read + Seek + Send + Sync + 'static>(inner: R) -> Result<Decoded, String> {
-        Self::open_stream(inner, false)
+        Self::open_stream(inner, false, Arc::default())
     }
 
-    pub(crate) fn open_stream<R: Read + Seek + Send + Sync + 'static>(inner: R, expect_flac: bool) -> Result<Decoded, String> {
+    pub(crate) fn from_buf(buf: &Arc<Buf>, expect_flac: bool) -> Result<Decoded, String> {
+        let reader = buf.reader();
+        let control = reader.control.clone();
+        Self::open_stream(reader, expect_flac, control)
+    }
+
+    fn open_stream<R: Read + Seek + Send + Sync + 'static>(inner: R, expect_flac: bool, control: Arc<ReadControl>) -> Result<Decoded, String> {
         let seekable = Arc::new(AtomicBool::new(false));
-        let input = Input { inner, seekable: seekable.clone() };
+        let input = Input { inner, seekable: seekable.clone(), control: control.clone() };
         let mss = MediaSourceStream::new(Box::new(input), Default::default());
         let opts = FormatOptions { enable_gapless: true, ..Default::default() };
         let probed = symphonia::default::get_probe()
@@ -94,18 +104,22 @@ impl Decoded {
         let track = track.id;
         // Заготовка до первого пакета: у SampleBuffer каналов не может быть ноль.
         let spec = SignalSpec::new(44100, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
-        let mut d = Decoded { format, decoder, track, spec, buffer: SampleBuffer::new(0, spec), at: 0, total };
-        if !d.decode_next() {
+        let mut d = Decoded { control, format, decoder, track, spec, buffer: SampleBuffer::new(0, spec), at: 0, total };
+        if !d.decode_next().map_err(|e| format!("декодирование: {e}"))? {
             return Err("в треке нет звука".into());
         }
         Ok(d)
     }
 
-    /// Следующий пакет своей дорожки в буфер. `false` — трек кончился или оборвался.
-    fn decode_next(&mut self) -> bool {
+    /// Следующий пакет своей дорожки в буфер. `Ok(false)` — конец потока.
+    fn decode_next(&mut self) -> Result<bool, Error> {
         let mut errors = 0;
         loop {
-            let Ok(packet) = self.format.next_packet() else { return false };
+            let packet = match self.format.next_packet() {
+                Ok(packet) => packet,
+                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(e) => return Err(e),
+            };
             if packet.track_id() != self.track {
                 continue;
             }
@@ -117,10 +131,10 @@ impl Decoded {
                     }
                     self.buffer.copy_interleaved_ref(decoded);
                     self.at = 0;
-                    return true;
+                    return Ok(true);
                 }
                 Err(Error::DecodeError(_)) if errors < MAX_DECODE_RETRIES => errors += 1,
-                Err(_) => return false,
+                Err(e) => return Err(e),
             }
         }
     }
@@ -130,7 +144,7 @@ impl Iterator for Decoded {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        if self.at >= self.buffer.len() && !self.decode_next() {
+        if self.at >= self.buffer.len() && !self.decode_next().ok()? {
             return None;
         }
         let x = *self.buffer.samples().get(self.at)?;
@@ -161,16 +175,16 @@ impl Source for Decoded {
         let seeked = self
             .format
             .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track) })
-            .map_err(|_| SeekError::NotSupported { underlying_source: "decode::Decoded" })?;
+            .map_err(|e| SeekError::Other(Box::new(e)))?;
         self.decoder.reset();
+        self.buffer.clear();
+        self.at = 0;
         // Точно на место, как у rodio: после перехода к ближайшему пакету лишние кадры
         // пропускаются.
         let mut skip = seeked.required_ts.saturating_sub(seeked.actual_ts);
         loop {
-            if !self.decode_next() {
-                self.buffer.clear();
-                self.at = 0;
-                return Ok(());
+            if !self.decode_next().map_err(|e| SeekError::Other(Box::new(e)))? {
+                return Err(SeekError::Other(Box::new(std::io::Error::other("нет пакета в позиции перемотки"))));
             }
             let frames = (self.buffer.len() / self.channels() as usize) as u64;
             if frames > skip {
@@ -185,12 +199,21 @@ impl Source for Decoded {
 #[cfg(test)]
 #[test]
 fn declared_flac_requires_a_flac_audio_track() {
-    use std::io::Cursor;
     let mp3 = include_bytes!("../../tests/fixtures/silence.mp3");
     let flac = include_bytes!("../../tests/fixtures/native.flac");
     let mp4 = include_bytes!("../../tests/fixtures/flac24.m4a");
-    assert!(Decoded::open_stream(Cursor::new(&mp4[..]), true).is_ok());
-    assert!(Decoded::open_stream(Cursor::new(&mp3[..]), false).is_ok());
-    assert!(Decoded::open_stream(Cursor::new(&flac[..]), true).is_ok());
-    assert!(Decoded::open_stream(Cursor::new(&mp3[..]), true).is_err());
+    assert!(Decoded::from_buf(&Buf::from_bytes(mp4), true).is_ok());
+    assert!(Decoded::from_buf(&Buf::from_bytes(mp3), false).is_ok());
+    assert!(Decoded::from_buf(&Buf::from_bytes(flac), true).is_ok());
+    assert!(Decoded::from_buf(&Buf::from_bytes(mp3), true).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn native_flac_resumes_at_a_nonzero_position() {
+    let buf = Buf::from_bytes(include_bytes!("../../tests/fixtures/native.flac"));
+    let mut src = Decoded::from_buf(&buf, true).unwrap();
+    src.try_seek(Duration::from_millis(125)).unwrap();
+    assert!(src.next().is_some());
+    while src.decode_next().unwrap() {}
 }

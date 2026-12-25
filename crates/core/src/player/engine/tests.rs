@@ -89,6 +89,9 @@ fn superseded_prefetch_starts_a_new_worker() {
     engine.q.queue.push_back(track);
     engine.sh().duration = 10.0;
     engine.prefetch_next();
+    assert_eq!(engine.prefetch_request, 0, "префетч на паузе");
+    engine.paused = false;
+    engine.prefetch_next();
     assert!(engine.prefetching.as_ref() == Some(&key));
     let worker = thread::spawn(move || {
         let (mut client, _) = server.accept().unwrap();
@@ -106,6 +109,9 @@ fn superseded_prefetch_starts_a_new_worker() {
     });
     let msg = rx.recv_timeout(Duration::from_secs(10)).expect("нет результата новой предзагрузки");
     assert!(matches!(msg, Msg::Prefetch { key: ref got, .. } if *got == key));
+    engine.handle(msg);
+    engine.prefetch_next();
+    assert!(engine.prefetching.is_none(), "повтор сразу после ошибки");
     let path = worker.join().unwrap();
     if key.quality == 0 {
         assert!(path.contains("quality=lossless"));
@@ -119,7 +125,7 @@ fn changing_quality_discards_ready_and_inflight_prefetch() {
     let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     let track = crate::api::parse_track(&serde_json::json!({"id": 7, "title": "track"})).unwrap();
     let buf = Buf::from_bytes(include_bytes!("../../../tests/fixtures/silence.mp3"));
-    let audio = || (buf.clone(), Decoded::open(buf.reader()).unwrap(), "MP3".into());
+    let audio = || (buf.clone(), Decoded::from_buf(&buf, false).unwrap(), "MP3".into());
     let mut key = PrefetchKey::current(&track.id);
     key.quality = key.quality.wrapping_add(1);
     engine.q.queue.push_back(track.clone());
@@ -138,6 +144,23 @@ fn changing_quality_discards_ready_and_inflight_prefetch() {
     assert!(engine.prefetching.is_some() && engine.prefetch.is_none());
     engine.handle(Msg::Prefetch { request: engine.prefetch_request, key, res: Ok(audio()) });
     assert!(engine.prefetching.is_none() && engine.prefetch.is_none() && engine.current_buf.is_none());
+}
+
+#[test]
+fn broken_prefetch_is_not_played_or_crossfaded() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let track = crate::api::parse_track(&serde_json::json!({"id": 7, "title": "track"})).unwrap();
+    let src = Decoded::open(Cursor::new(include_bytes!("../../../tests/fixtures/silence.mp3"))).unwrap();
+    e.prefetch = Some((PrefetchKey::current(&track.id), (Buf::failed_for_test(), src, "MP3".into())));
+    e.q.queue.push_back(track);
+    e.loaded = true;
+    e.paused = false;
+    e.crossfade = Duration::from_secs(1);
+    e.sh().duration = 10.0;
+    e.held_pos = Some(9.5);
+    assert!(!e.crossfade_due());
+    e.play_from_queue();
+    assert!(e.prefetch.is_none() && e.current_buf.is_none() && !e.loaded);
 }
 
 #[test]
