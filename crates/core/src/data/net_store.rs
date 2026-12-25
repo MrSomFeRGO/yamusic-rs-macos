@@ -242,6 +242,14 @@ impl Net {
         self.store.lock().unwrap().remove(key);
     }
 
+    /// При повторном открытии разрешаем новый запрос, сохраняя данные и текущую загрузку.
+    pub fn forget_failed(&self, key: &str) {
+        let mut store = self.store.lock().unwrap();
+        if store.get(key).is_some_and(|s| !s.loading && matches!(s.data, Some(Err(_)))) {
+            store.remove(key);
+        }
+    }
+
     pub fn dislike_saved(&self, track: &Track) {
         self.forget("dislikes");
         // Дизлайк мог относиться к треку, у которого вообще не было лайка.
@@ -387,6 +395,22 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_playlists_only_discards_a_finished_error() {
+        let net = Net::new(Api::new(""), "test".into(), Arc::new(|| {}));
+        for (loading, data, keep) in [
+            (false, Some(Err("сеть".into())), false),
+            (true, Some(Err("сеть".into())), true),
+            (true, None, true),
+            (false, Some(Ok(Arc::new(Data::Playlists(vec![])))), true),
+        ] {
+            let slot = Slot { data, loading, refresh_again: false, at: Instant::now() };
+            net.store.lock().unwrap().insert("playlists".into(), slot);
+            net.forget_failed("playlists");
+            assert_eq!(net.peek("playlists").is_some(), keep);
+        }
+    }
 
     #[test]
     fn saved_like_updates_open_and_cached_favorites() {

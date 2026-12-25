@@ -1,5 +1,6 @@
 //! Вход, меню аккаунта, настройки и скачивание треков.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,11 +33,49 @@ pub(super) fn music_dir(cfg: &Config) -> std::path::PathBuf {
     sys::music_dir().join("Яндекс Музыка")
 }
 
+#[derive(Clone, Copy)]
+enum Refresh {
+    Idle,
+    Pending,
+    RetryAt(Instant),
+    Updated,
+}
+
+impl Refresh {
+    fn failed(error: &str) -> Self {
+        // auth::refresh отличает транспорт и нечитаемый ответ от отказа OAuth.
+        if error.starts_with("сеть:") || error.starts_with("ответ OAuth:") {
+            Self::RetryAt(Instant::now() + Duration::from_secs(30))
+        } else {
+            Self::Idle
+        }
+    }
+}
+
+thread_local! {
+    static REFRESH: Cell<Refresh> = const { Cell::new(Refresh::Idle) };
+}
+
+/// Пока идёт продление, таймер ещё раз проверит отказ. Новый токен пробуем один раз.
+fn retry_after_refresh(token: Option<&str>, send: impl FnOnce(Cmd)) -> bool {
+    match REFRESH.get() {
+        Refresh::Pending | Refresh::RetryAt(_) => true,
+        Refresh::Updated => {
+            REFRESH.set(Refresh::Idle);
+            let Some(token) = token else { return false };
+            send(Cmd::Login(token.to_owned()));
+            true
+        }
+        Refresh::Idle => false,
+    }
+}
+
 impl Ctx {
     // ---------- вход ----------
 
     /// Показать экран входа и запросить код устройства; дальше поток ждёт подтверждения.
     pub(super) fn login_start(self: &Rc<Self>) {
+        REFRESH.set(Refresh::Idle);
         let generation = SESSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let ui = self.ui();
         let app = ui.global::<App>();
@@ -114,25 +153,49 @@ impl Ctx {
             return;
         }
         let generation = session();
-        std::thread::spawn(move || match yamusic_core::api::auth::refresh(&refresh) {
-            Ok(t) => {
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_session(generation, |c| {
-                        let mut st = c.st.borrow_mut();
-                        if st.cfg.refresh_token.as_ref() != Some(&refresh) || st.cfg.token.is_none() {
-                            return;
-                        }
-                        st.cfg.token = Some(t.access);
-                        if t.refresh.is_some() {
-                            st.cfg.refresh_token = t.refresh;
-                        }
-                        st.cfg.token_expires = t.expires_in.map(|s| yamusic_core::config::now_secs() + s);
-                        st.cfg.save();
-                    })
-                });
-            }
-            Err(e) => log(format!("продление токена: {e}")),
+        REFRESH.set(Refresh::Pending);
+        std::thread::spawn(move || {
+            let result = yamusic_core::api::auth::refresh(&refresh);
+            let _ = slint::invoke_from_event_loop(move || with_session(generation, |c| {
+                let mut st = c.st.borrow_mut();
+                if st.cfg.refresh_token.as_ref() != Some(&refresh) || st.cfg.token.is_none() {
+                    return;
+                }
+                let t = match result {
+                    Ok(t) => t,
+                    Err(e) => {
+                        REFRESH.set(Refresh::failed(&e));
+                        return log(format!("продление токена: {e}"));
+                    }
+                };
+                REFRESH.set(if st.cfg.token.as_ref() != Some(&t.access) { Refresh::Updated } else { Refresh::Idle });
+                st.cfg.token = Some(t.access);
+                if t.refresh.is_some() {
+                    st.cfg.refresh_token = t.refresh;
+                }
+                st.cfg.token_expires = t.expires_in.map(|s| yamusic_core::config::now_secs() + s);
+                st.cfg.save();
+            }));
         });
+    }
+
+    pub(super) fn login_rejected(self: &Rc<Self>) {
+        // Таймер опрашивает тот же 401, пока не удастся продлить вход.
+        if matches!(REFRESH.get(), Refresh::RetryAt(at) if Instant::now() >= at) {
+            self.refresh_token_if_needed();
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            if retry_after_refresh(st.cfg.token.as_deref(), |cmd| self.player.send(cmd)) {
+                return;
+            }
+            st.cfg.forget_token();
+            st.cfg.forget_refresh();
+            st.cfg.token_expires = None;
+            st.cfg.save();
+        }
+        self.login_start();
     }
 
     fn logout(self: &Rc<Self>) {
@@ -642,6 +705,36 @@ pub(super) fn bind(app: &App) {
             c.download_tracks(key, folder, naming, l.tracks.clone());
         })
     });
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_login_keeps_refresh_after_transport_failure() {
+    for error in ["сеть: timeout", "ответ OAuth: Bad Gateway"] {
+        REFRESH.set(Refresh::failed(error));
+        assert!(matches!(REFRESH.get(), Refresh::RetryAt(_)));
+        for _ in 0..2 {
+            assert!(retry_after_refresh(Some("old"), |_| panic!()));
+        }
+    }
+    REFRESH.set(Refresh::failed("invalid_grant"));
+    assert!(!retry_after_refresh(Some("old"), |_| panic!()));
+}
+
+#[cfg(test)]
+#[test]
+fn old_login_failure_waits_for_refresh_and_retries_once() {
+    for early in [true, false] {
+        REFRESH.set(Refresh::Pending);
+        if early {
+            assert!(retry_after_refresh(Some("old"), |_| panic!()));
+        }
+        REFRESH.set(Refresh::Updated);
+        let mut retry = None;
+        assert!(retry_after_refresh(Some("new"), |cmd| retry = Some(cmd)));
+        assert!(matches!(retry, Some(Cmd::Login(t)) if t == "new"));
+        assert!(!retry_after_refresh(Some("new"), |_| panic!()));
+    }
 }
 
 #[cfg(test)]

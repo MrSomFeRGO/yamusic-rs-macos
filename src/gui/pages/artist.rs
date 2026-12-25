@@ -14,6 +14,12 @@ use crate::gui::{with_ctx, App, Ctx, Page};
 /// Картинка блока «Знакомое вам» на странице исполнителя — адрес из FamiliarYou оригинала.
 const FAMILIAR_COVER: &str = "avatars.mds.yandex.net/get-music-misc/2419084/img.65faec7dd0866004f49a38bc/%%";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reaction {
+    Like,
+    Dislike,
+}
+
 impl Ctx {
     pub(in crate::gui) fn refresh_artist(self: &Rc<Self>) {
         let ui = self.ui();
@@ -143,19 +149,31 @@ impl Ctx {
         st.artist.disliked.as_ref().map_or_else(|| st.artist.dislike_changes.get(id) == Some(&true), |set| set.contains(id))
     }
 
+    fn artist_choice(&self, id: &str) -> Option<Reaction> {
+        if self.artist_disliked(id) {
+            Some(Reaction::Dislike)
+        } else {
+            self.st.borrow().artist.liked.contains(id).then_some(Reaction::Like)
+        }
+    }
+
     pub(in crate::gui) fn artist_reaction(&self, id: String, name: String, dislike: bool) {
+        if self.st.borrow().net.is_none() { return; }
+        let saved = self.artist_choice(&id);
+        let kind = if dislike { Reaction::Dislike } else { Reaction::Like };
+        let wanted = (saved != Some(kind)).then_some(kind);
+        self.set_artist_reaction(&id, wanted);
+        // Пока запрос в пути, в интерфейсе хранится последний выбор.
+        if self.st.borrow_mut().artist.pending.insert(id.clone()) {
+            self.save_artist_reaction(id, name, saved, wanted);
+        }
+    }
+
+    fn save_artist_reaction(&self, id: String, name: String, saved: Option<Reaction>, sent: Option<Reaction>) {
         let Some(net) = self.st.borrow().net.clone() else { return };
         let generation = crate::gui::session();
-        let was_disliked = self.artist_disliked(&id);
-        let was_liked = {
-            let mut st = self.st.borrow_mut();
-            if !st.artist.pending.insert(id.clone()) {
-                return;
-            }
-            st.artist.liked.contains(&id)
-        };
-        let remove = if dislike { was_disliked } else { was_liked };
-        self.set_artist_reaction(&id, !dislike && !remove, dislike && !remove);
+        let dislike = sent.or(saved) == Some(Reaction::Dislike);
+        let remove = sent.is_none();
         std::thread::spawn(move || {
             let result = if dislike {
                 net.api.dislike_artist(&net.uid, &id, remove)
@@ -163,10 +181,15 @@ impl Ctx {
                 net.api.like_entity(&net.uid, "artists", &id, remove)
             };
             let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| {
+                let wanted = c.artist_choice(&id);
+                let confirmed = if result.is_ok() { sent } else { saved };
+                if wanted != sent && wanted != confirmed {
+                    return c.save_artist_reaction(id, name, confirmed, wanted);
+                }
                 c.st.borrow_mut().artist.pending.remove(&id);
                 match result {
                     Err(e) => {
-                        c.set_artist_reaction(&id, was_liked, was_disliked);
+                        c.set_artist_reaction(&id, saved);
                         net.say(format!("Не удалось сохранить: {e}"));
                     }
                     Ok(()) if dislike && remove => net.say(format!("{name} убран из «Не нравится»")),
@@ -178,7 +201,9 @@ impl Ctx {
         });
     }
 
-    fn set_artist_reaction(&self, id: &str, liked: bool, disliked: bool) {
+    fn set_artist_reaction(&self, id: &str, choice: Option<Reaction>) {
+        let liked = choice == Some(Reaction::Like);
+        let disliked = choice == Some(Reaction::Dislike);
         let mut st = self.st.borrow_mut();
         if liked {
             st.artist.liked.insert(id.to_string());

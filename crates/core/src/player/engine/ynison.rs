@@ -21,6 +21,8 @@ pub(super) struct Ynison {
     pub volume_due: Option<Instant>,
     pub system_volume: Option<f32>,
     pub remote_request: u64,
+    /// Перевод между устройствами не прерывает загрузку очереди до подтверждения.
+    pub transfer_request: u64,
     pub remote_pending: bool,
     /// Поколение удалённой загрузки и признак локального изменения паузы.
     pub remote_load: Option<(u64, bool)>,
@@ -36,13 +38,24 @@ impl Ynison {
             .map(|at| at.saturating_duration_since(now)).fold(Duration::from_millis(200), Duration::min)
     }
 
+    fn invalidate_transfer(&mut self) -> u64 {
+        self.transfer_request = self.transfer_request.wrapping_add(1);
+        self.transfer_request
+    }
+
     pub fn cancel_remote(&mut self) {
         self.remote_request += 1;
+        self.invalidate_transfer();
         self.remote_pending = false;
     }
 
     pub fn reset(&mut self) {
-        *self = Self { remote_request: self.remote_request + 1, system_volume: self.system_volume, ..Self::default() };
+        *self = Self {
+            remote_request: self.remote_request + 1,
+            transfer_request: self.invalidate_transfer(),
+            system_volume: self.system_volume,
+            ..Self::default()
+        };
     }
 }
 
@@ -154,6 +167,7 @@ impl Engine {
     }
 
     pub(super) fn transfer_device(&mut self, target: Option<String>, done: Box<dyn FnOnce(crate::api::Res<()>) + Send>) {
+        let request = self.ynison.invalidate_transfer();
         let Some(api) = self.api.clone() else {
             done(Err("нет входа".into()));
             return;
@@ -172,7 +186,7 @@ impl Engine {
             std::thread::spawn(move || {
                 let res = crate::api::ynison::transfer(api.token(), &crate::api::ynison::device_id(), &target_id, now);
                 if res.is_ok() {
-                    let _ = tx.send(Msg::TransferOut);
+                    let _ = tx.send(Msg::TransferOut { request });
                 }
                 done(res);
             });
@@ -186,7 +200,7 @@ impl Engine {
         std::thread::spawn(move || {
             let ctl = format!("{}-ctl", crate::api::ynison::device_id());
             let res = crate::api::ynison::playing(api.token(), &ctl).and_then(|p| resolve_playing(&api, p));
-            let _ = tx.send(Msg::Claimed { res, done });
+            let _ = tx.send(Msg::Claimed { request, res, done });
         });
     }
 
@@ -222,6 +236,7 @@ impl Engine {
     }
 
     fn remote_player(&mut self, mut p: Playing, change: Change) {
+        self.ynison.invalidate_transfer();
         self.ynison.remote_request += 1;
         self.ynison.seek_due = None;
         self.ynison.published = Some(Instant::now());

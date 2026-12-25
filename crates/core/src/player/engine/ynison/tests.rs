@@ -2,7 +2,7 @@ use super::*;
 use crate::api::Track;
 use crate::audio::{decode::Decoded, output::Output, stream::Buf};
 use rodio::{buffer::SamplesBuffer, Sink};
-use crate::player::{After, Cmd, ListKind, Repeat, Source};
+use crate::player::{After, Cmd, ListKind, Repeat, Resume, Source};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +16,78 @@ fn track(id: u32) -> Track {
 
 fn source() -> Source {
     Source::List { kind: ListKind::Album, id: "5".into(), title: String::new() }
+}
+
+fn claim(e: &mut Engine, request: u64, res: crate::api::Res<Option<Resume>>) -> crate::api::Res<()> {
+    let (tx, rx) = mpsc::channel();
+    e.handle(Msg::Claimed { request, res, done: Box::new(move |result| tx.send(result).unwrap()) });
+    rx.try_recv().unwrap()
+}
+
+fn remote_queue() -> Resume {
+    Resume { source: source(), tracks: vec![track(2)], index: 0, position: 34.0, repeat: Repeat::Off, order: None }
+}
+
+#[test]
+fn failed_claim_returns_the_error_without_resuming_or_changing_the_queue() {
+    let mut e = engine();
+    e.q.current = Some(track(1));
+    e.ynison.remote_pending = true;
+    let request = e.ynison.transfer_request;
+    assert_eq!(claim(&mut e, request, Err("сеть: timeout".into())), Err("сеть: timeout".into()));
+    assert!(e.paused && e.ynison.remote_pending);
+    assert_eq!(e.q.current.as_ref().unwrap().id, "1");
+    assert_eq!(claim(&mut e, request, Ok(None)), Ok(()));
+    assert!(!e.paused && !e.ynison.remote_pending);
+    assert_eq!(e.q.current.as_ref().unwrap().id, "1");
+    let request = e.ynison.transfer_request;
+    assert_eq!(claim(&mut e, request, Ok(Some(remote_queue()))), Ok(()));
+    assert!(!e.paused && e.ynison.remote_load.is_none());
+    assert_eq!(e.q.current.as_ref().unwrap().id, "2");
+}
+
+#[test]
+fn late_transfers_cannot_replace_or_pause_new_playback() {
+    for cmd in [Cmd::Logout, Cmd::Pause, Cmd::Resume, Cmd::Next, Cmd::Seek(10.0)] {
+        let mut e = engine();
+        let request = e.ynison.transfer_request;
+        e.cmd(cmd);
+        e.q.current = Some(track(1));
+        e.paused = true;
+        assert!(claim(&mut e, request, Ok(Some(remote_queue()))).is_err());
+        assert!(e.paused);
+        assert_eq!(e.q.current.as_ref().unwrap().id, "1");
+        e.paused = false;
+        e.ynison.session = Some(Session::channel().0);
+        e.handle(Msg::TransferOut { request });
+        assert!(!e.paused && e.ynison.session.is_some());
+        e.handle(Msg::TransferOut { request: e.ynison.transfer_request });
+        assert!(e.paused && e.ynison.session.is_none());
+    }
+}
+
+#[test]
+fn selecting_the_active_device_supersedes_an_earlier_transfer() {
+    let mut e = engine();
+    e.api = Some(crate::api::Api::new(""));
+    e.paused = false;
+    e.ynison.session = Some(Session::channel().0);
+    let request = e.ynison.transfer_request;
+    e.cmd(Cmd::TransferDevice(None, Box::new(|result| result.unwrap())));
+    e.handle(Msg::TransferOut { request });
+    assert!(!e.paused && e.ynison.session.is_some());
+}
+
+#[test]
+fn remote_pause_supersedes_a_pending_claim() {
+    let mut e = engine();
+    e.q.current = Some(track(1));
+    e.paused = false;
+    let request = e.ynison.transfer_request;
+    let state = Playing { track_ids: vec!["1".into()], paused: true, ..Playing::default() };
+    e.remote_player(state, Change::Status);
+    assert!(claim(&mut e, request, Ok(None)).is_err());
+    assert!(e.paused);
 }
 
 #[test]

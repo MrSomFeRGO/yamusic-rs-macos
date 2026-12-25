@@ -374,6 +374,10 @@ impl Ctx {
     fn open_menu_playlists(self: &Rc<Self>) {
         {
             let mut st = self.st.borrow_mut();
+            if let Some(net) = &st.net {
+                net.forget_failed("playlists");
+            }
+            st.menu.playlist_request = Arc::new(());
             st.menu.playlist_data = None;
             st.menu.playlists.clear();
         }
@@ -393,8 +397,12 @@ impl Ctx {
         }
         let Some(Ok(data)) = net.get("playlists") else { return };
         let Data::Playlists(pls) = &*data else { return };
-        if self.st.borrow().menu.playlist_data.as_ref().is_some_and(|old| Arc::ptr_eq(old, &data)) {
-            return;
+        {
+            let st = self.st.borrow();
+            // После ошибки проверим только выбранный плейлист, без повторов на каждом обновлении окна.
+            if st.menu.playlist_data.as_ref().map_or(!st.menu.playlists.is_empty(), |old| Arc::ptr_eq(old, &data)) {
+                return;
+            }
         }
         let own: Vec<Playlist> = pls.iter().filter(|p| p.uid == net.uid).cloned().collect();
         let names: Vec<SharedString> = own.iter().map(|p| SharedString::from(p.title.as_str())).collect();
@@ -417,21 +425,22 @@ impl Ctx {
         let Some(track_id) = track.filter(|_| !kinds.is_empty()) else { return };
         let generation = crate::gui::session();
         std::thread::spawn(move || {
-            let has = match net.api.playlists_with_track(&net.uid, &kinds, &track_id) {
-                Ok(has) => has,
-                Err(e) => {
-                    log(format!("плейлисты с треком {track_id}: {e}"));
-                    return net.say(crate::i18n::tr("При выполнении действия произошла ошибка"));
-                }
-            };
+            let result = net.api.playlists_with_track(&net.uid, &kinds, &track_id);
             let _ = slint::invoke_from_event_loop(move || {
                 crate::gui::with_session(generation, |c| {
-                    let st = c.st.borrow();
+                    let mut st = c.st.borrow_mut();
                     if st.menu.track.as_ref().is_none_or(|t| t.id != track_id)
                         || !Arc::ptr_eq(&st.menu.playlist_request, &request) {
                         return;
                     }
-                    let marks: Vec<bool> = st.menu.playlists.iter().map(|p| has.contains(&p.kind)).collect();
+                    let marks: Vec<bool> = match result {
+                        Ok(has) => st.menu.playlists.iter().map(|p| has.contains(&p.kind)).collect(),
+                        Err(e) => {
+                            log(format!("плейлисты с треком {track_id}: {e}"));
+                            st.menu.playlist_data = None;
+                            vec![false; st.menu.playlists.len()]
+                        }
+                    };
                     drop(st);
                     c.ui().global::<App>().set_menu_playlist_has(ModelRc::from(Rc::new(VecModel::from(marks))));
                 });
@@ -640,6 +649,17 @@ impl Ctx {
         }
     }
 
+    /// Без галочки после сетевой ошибки не добавляем дубликат и не удаляем трек вслепую.
+    pub(super) fn check_and_add_track(net: Net, pl: Playlist, track: Track, title: String) {
+        std::thread::spawn(move || {
+            match net.api.playlist(&pl.uid, &pl.kind) {
+                Ok((_, tracks)) if tracks.iter().any(|t| t.id == track.id) => net.say("Трек уже есть в этом плейлисте"),
+                Ok(_) => net.add_to_playlist(&pl, vec![track], title),
+                Err(e) => net.say(format!("Не удалось проверить плейлист: {e}")),
+            }
+        });
+    }
+
     fn menu_playlist(self: &Rc<Self>, i: usize) {
         let (t, pl, net) = {
             let st = self.st.borrow();
@@ -653,7 +673,11 @@ impl Ctx {
             let Some(has) = self.ui().global::<App>().get_menu_playlist_has().row_data(i) else { return };
             if !has {
                 let title = t.title.clone();
-                net.add_to_playlist(&pl, vec![t], title);
+                if self.st.borrow().menu.playlist_data.is_none() {
+                    Self::check_and_add_track(net, pl, t, title);
+                } else {
+                    net.add_to_playlist(&pl, vec![t], title);
+                }
                 return;
             }
             // Как у оригинала: повторный выбор плейлиста убирает из него трек.

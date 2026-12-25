@@ -115,6 +115,8 @@ pub enum Cmd {
     Login(String),
     Logout,
     PlayPause,
+    /// Поставить на паузу, в том числе пока трек загружается.
+    Pause,
     /// Снять с паузы (если уже играет — ничего не делать).
     Resume,
     Next,
@@ -191,8 +193,8 @@ enum Msg {
     Prefetch { request: u64, key: PrefetchKey, res: Res<Audio> },
     Resume(u64, Res<Option<Resume>>),
     Remote { request: u64, paused: bool, res: Res<Option<Resume>> },
-    TransferOut,
-    Claimed { res: Res<Option<Resume>>, done: Box<dyn FnOnce(Res<()>) + Send> },
+    TransferOut { request: u64 },
+    Claimed { request: u64, res: Res<Option<Resume>>, done: Box<dyn FnOnce(Res<()>) + Send> },
     PlaySent,
 }
 
@@ -230,6 +232,10 @@ impl Player {
     }
 
     pub fn send(&self, c: Cmd) {
+        // До обработки команды следующий опрос интерфейса уже не должен видеть прежний отказ.
+        if matches!(c, Cmd::Login(_)) {
+            self.shared.lock().unwrap().status = Status::Connecting;
+        }
         let _ = self.tx.send(Msg::Cmd(c));
     }
 
@@ -243,6 +249,21 @@ impl Player {
     /// Сразу запоминаем выбранное время, иначе бегунок на миг вернётся к старой позиции.
     pub fn seek(&self, seconds: f32) -> Option<f32> {
         let mut s = self.shared.lock().unwrap();
+        self.seek_locked(&mut s, seconds)
+    }
+
+    /// Шаг вперёд или назад внутри выпуска подкаста или главы аудиокниги.
+    pub fn seek_by(&self, delta: f32) -> Option<f32> {
+        let mut s = self.shared.lock().unwrap();
+        let track = s.track.as_ref()?;
+        if !track.is_episode() && !track.is_chapter() {
+            return None;
+        }
+        let seconds = s.position + delta;
+        self.seek_locked(&mut s, seconds)
+    }
+
+    fn seek_locked(&self, s: &mut Shared, seconds: f32) -> Option<f32> {
         if !seconds.is_finite() || s.loading || s.track.is_none() || s.duration <= 0.0 {
             return None;
         }
@@ -264,5 +285,30 @@ impl Player {
 
     pub fn is_disliked(&self, id: &str) -> bool {
         self.dislikes.lock().unwrap().contains(id)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn relative_seeks_use_the_current_spoken_track_and_latest_position() {
+    let (tx, rx) = mpsc::channel();
+    let player = Player { tx, shared: Default::default(), likes: Default::default(), dislikes: Default::default(), eq: Default::default() };
+    let mut track = crate::api::parse_track(&serde_json::json!({"id": 1, "title": "test"})).unwrap();
+    {
+        let mut s = player.shared.lock().unwrap();
+        s.track = Some(track.clone());
+        s.track_generation = 7;
+        s.duration = 60.0;
+        s.position = 20.0;
+    }
+    assert_eq!(player.seek_by(10.0), None);
+    for kind in ["podcast-episode", "audiobook"] {
+        track.kind = kind.into();
+        player.shared.lock().unwrap().track = Some(track.clone());
+        assert_eq!(player.seek_by(f32::NAN), None);
+        for (delta, expected) in [(15.0, 35.0), (30.0, 60.0), (-90.0, 0.0), (20.0, 20.0)] {
+            assert_eq!(player.seek_by(delta), Some(expected));
+            assert!(matches!(rx.try_recv(), Ok(Msg::Seek { seconds, track_generation: 7, .. }) if seconds == expected));
+        }
     }
 }

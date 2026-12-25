@@ -81,6 +81,9 @@ impl Ctx {
 
     /// Окно «Добавить в плейлист» для треков.
     pub(in crate::gui) fn open_picker(self: &Rc<Self>, tracks: Vec<Track>, title: String) {
+        if let Some(net) = &self.st.borrow().net {
+            net.forget_failed("playlists");
+        }
         PICK.set(Pick { tracks, title, ..Pick::default() });
         let ui = self.ui();
         let d = ui.global::<Dialogs>();
@@ -150,9 +153,6 @@ impl Ctx {
     }
 
     fn pick(self: &Rc<Self>, id: &str) {
-        if id != LIKES && PICK.with_borrow(|p| p.tracks.len() == 1 && p.has.is_none()) {
-            return;
-        }
         self.ui().global::<Dialogs>().set_picker_open(false);
         let Some(net) = self.st.borrow().net.clone() else { return };
         let picked = PICK.take();
@@ -163,14 +163,26 @@ impl Ctx {
         } else if picked.has.iter().flatten().any(|kind| kind == id) {
             self.toast("Трек уже есть в этом плейлисте");
         } else if let Some(pl) = picked.playlists.iter().find(|p| p.kind == id) {
-            net.add_to_playlist(pl, picked.tracks, picked.title);
+            if let (None, [track]) = (&picked.has, picked.tracks.as_slice()) {
+                Self::check_and_add_track(net, pl.clone(), track.clone(), picked.title);
+            } else {
+                net.add_to_playlist(pl, picked.tracks, picked.title);
+            }
         }
     }
 
     /// Новый плейлист с треками из окна. Название, которое уже есть, выбирает тот плейлист.
     fn pick_new(self: &Rc<Self>, title: &str) {
         let title = title.trim().to_string();
-        if title.is_empty() || PICK.with_borrow(|p| p.data.is_none()) {
+        if title.is_empty() {
+            return;
+        }
+        if PICK.with_borrow(|p| p.data.is_none()) {
+            self.toast("Список плейлистов ещё не загружен. Попробуйте ещё раз.");
+            if let Some(net) = &self.st.borrow().net {
+                net.forget_failed("playlists");
+            }
+            self.show_picker();
             return;
         }
         let same = PICK.with_borrow(|p| p.playlists.iter().find(|p| p.title == title).map(|p| p.kind.clone()));

@@ -385,15 +385,27 @@ impl Engine {
                     self.lose_ynison();
                 }
             }
-            Msg::TransferOut => self.lose_ynison(),
-            Msg::Claimed { res, done } => {
+            Msg::TransferOut { request } => {
+                if request == self.ynison.transfer_request {
+                    self.lose_ynison();
+                }
+            }
+            Msg::Claimed { request, res, done } => {
+                if request != self.ynison.transfer_request {
+                    return done(Err("Перевод воспроизведения отменён".into()));
+                }
                 match res {
                     Ok(Some(r)) => {
+                        self.ynison.cancel_remote();
                         self.paused = false;
                         self.apply_resume(r);
                         self.ynison.remote_load = None;
                     }
-                    _ => self.resume(),
+                    Ok(None) => {
+                        self.ynison.cancel_remote();
+                        self.resume();
+                    }
+                    Err(e) => return done(Err(e)),
                 }
                 done(Ok(()));
             }
@@ -555,7 +567,8 @@ impl Engine {
 
     pub(super) fn cmd(&mut self, c: Cmd) {
         if matches!(c, Cmd::PlayList { .. } | Cmd::Next | Cmd::Prev | Cmd::Jump(_) | Cmd::Wave(_) | Cmd::TuneWave(_)
-            | Cmd::Seek(_) | Cmd::Resume | Cmd::PlayPause | Cmd::Shuffle(_) | Cmd::Enqueue { .. } | Cmd::Repeat(_)) {
+            | Cmd::Seek(_) | Cmd::Resume | Cmd::Pause | Cmd::PlayPause | Cmd::Shuffle(_) | Cmd::Enqueue { .. } | Cmd::Repeat(_)
+            | Cmd::Dislike(_) | Cmd::AllowExplicit(_)) {
             self.ynison.cancel_remote();
         }
         match c {
@@ -598,7 +611,8 @@ impl Engine {
             Cmd::Leave(done) => self.leave(done),
             Cmd::TransferDevice(target, done) => self.transfer_device(target, done),
             Cmd::PlayPause if self.paused => self.resume(),
-            Cmd::PlayPause => {
+            Cmd::Pause if self.paused => {}
+            Cmd::Pause | Cmd::PlayPause => {
                 self.pause();
                 self.publish_status();
             }
@@ -718,5 +732,19 @@ impl Engine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pause_during_loading_never_resumes() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.paused = false;
+    e.sh().loading = true;
+    for _ in 0..2 {
+        e.cmd(Cmd::Pause);
+        e.sync();
+        let s = e.sh();
+        assert!(s.paused && s.loading && !s.playing);
     }
 }

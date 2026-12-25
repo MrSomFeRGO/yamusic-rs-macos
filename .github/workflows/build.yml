@@ -64,7 +64,14 @@ jobs:
           SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
           SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
         run: |
-          if security find-identity -v -p codesigning | grep -F "\"$SIGN_IDENTITY\"" >/dev/null; then
+          if security find-identity -v -p codesigning | awk -F '"' '
+            BEGIN { identity = ENVIRON["SIGN_IDENTITY"] }
+            NF >= 3 {
+              split($1, fields, " ")
+              if ($2 == identity || toupper(fields[2]) == toupper(identity)) exact++
+              else if (index($2, identity)) partial++
+            }
+            END { exit !(identity != "" && (exact == 1 || (exact == 0 && partial == 1))) }'; then
             echo "Сертификат уже доступен в локальной связке ключей"
             exit 0
           fi

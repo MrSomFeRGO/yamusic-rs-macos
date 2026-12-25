@@ -153,7 +153,7 @@ impl<S> Drop for Ahead<S> {
 
 impl<S> Ahead<S> {
     fn refill(&mut self) {
-        self.played += self.at as u64 / u64::from(self.channels.max(1));
+        self.played += (self.at as u64).div_ceil(u64::from(self.channels.max(1)));
         self.at = 0;
         self.chunk.clear();
         loop {
@@ -161,6 +161,7 @@ impl<S> Ahead<S> {
             let id = self.playback.control.requested.load(Ordering::Acquire);
             if self.gen != id {
                 self.gen = id;
+                self.ended = false;
                 self.playback.skipped.fetch_add(self.played, Ordering::Relaxed);
                 self.played = 0;
                 self.playback.applied.store(id, Ordering::Release);
@@ -183,6 +184,12 @@ impl<S> Iterator for Ahead<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
+        if self.gen != self.playback.control.requested.load(Ordering::Acquire) {
+            // При перемотке между каналами завершаем начатый кадр тишиной.
+            let channels = self.channels.max(1) as usize;
+            self.silence_left += (self.at.next_multiple_of(channels) - self.at) as u16;
+            self.refill();
+        }
         if self.silence_left > 0 {
             self.silence_left -= 1;
             return Some(0.0);
@@ -696,6 +703,17 @@ mod tests {
     }
 
     #[test]
+    fn direct_seek_discards_the_rest_of_the_chunk() {
+        let mut source = Ahead::new(stereo_ramp(), 44_100);
+        source.chunk = source.rx.recv_timeout(Duration::from_secs(2)).unwrap().1;
+        assert!(source.nth(2).unwrap() > 0.0);
+        source.playback.request(Duration::from_millis(20)).unwrap();
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(source.playback.skipped.load(Ordering::Relaxed), 2);
+        assert_eq!(Blocking(source).next(), Some(882.0 / 4096.0));
+    }
+
+    #[test]
     fn direct_seek_excludes_old_frames_and_underruns_from_the_clock() {
         let samples = rodio::buffer::SamplesBuffer::new(1, 1024, vec![0.5_f32; CHUNK * 4]);
         let mut source = Ahead::new(samples, 1024);
@@ -714,9 +732,6 @@ mod tests {
             assert_eq!(frames - playback.skipped.load(Ordering::Relaxed), 1);
             if second == 2 { break; }
             playback.request(Duration::from_secs(second + 1)).unwrap();
-            // Звуковой поток заканчивает уже начатую порцию.
-            assert_eq!(source.by_ref().take(CHUNK - 1).count(), CHUNK - 1);
-            frames += CHUNK as u64 - 1;
         }
     }
 

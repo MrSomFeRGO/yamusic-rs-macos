@@ -4,13 +4,15 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use reqwest::blocking::Response;
 
 /// Сколько раз подряд переподключаться, если байты после этого так и не пошли.
 const RETRIES: u32 = 4;
+/// Общий срок от первого обрыва до следующих байтов, включая получение новой ссылки.
+const MAX_RECONNECT: Duration = Duration::from_secs(60);
 
 struct Segment {
     total: Option<u64>,
@@ -76,6 +78,7 @@ impl Buf {
         std::thread::spawn(move || {
             let mut chunk = vec![0u8; 64 * 1024];
             let mut failures = 0;
+            let mut timer = None;
             loop {
                 if Arc::strong_count(&b) == 1 {
                     return;
@@ -97,6 +100,7 @@ impl Buf {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
                         crate::config::log(format!("загрузка оборвалась на {have} байте: {}", crate::config::chain(&e)));
+                        timer.get_or_insert_with(|| reconnect_timer(&b, have, MAX_RECONNECT));
                         let mut resume = |from| {
                             let next = reopen(from)?;
                             let mut part = Segment::from_response(&next, from, segment.total)?;
@@ -113,7 +117,10 @@ impl Buf {
                         };
                         match reconnect(&b, &mut resume, have, &mut failures, next_segment) {
                             Ok((next, part)) => {
-                                b.state.lock().unwrap().len = part.total;
+                                let mut st = b.state.lock().unwrap();
+                                if st.done { return; }
+                                st.len = part.total;
+                                drop(st);
                                 segment = part;
                                 resp = next;
                                 continue;
@@ -123,11 +130,13 @@ impl Buf {
                     }
                 };
                 let mut st = b.state.lock().unwrap();
+                if st.done { return; }
                 match res {
                     Ok(0) => st.done = true,
                     Ok(n) => {
                         st.have += n as u64;
                         failures = 0;
+                        timer = None;
                     }
                     Err(e) => {
                         st.err = Some(e);
@@ -183,17 +192,35 @@ impl Buf {
     }
 }
 
+/// `reopen` может блокироваться дольше всего бюджета. Будим читателей даже в этом случае.
+/// При поступлении байтов загрузчик закрывает канал и отменяет таймер.
+fn reconnect_timer(buf: &Arc<Buf>, from: u64, timeout: Duration) -> mpsc::Sender<()> {
+    let buf = Arc::downgrade(buf);
+    let (cancel, wait) = mpsc::channel();
+    std::thread::spawn(move || {
+        if wait.recv_timeout(timeout) != Err(mpsc::RecvTimeoutError::Timeout) { return; }
+        let Some(buf) = buf.upgrade() else { return };
+        let mut st = buf.state.lock().unwrap();
+        if !st.done && st.have == from {
+            st.err = Some("сеть: истекло время докачки".into());
+            st.done = true;
+            buf.cv.notify_all();
+        }
+    });
+    cancel
+}
+
 /// Ждёт и переоткрывает загрузку с байта `from`. `Err`, если попытки кончились или трек уже не нужен.
 fn reconnect<F>(buf: &Arc<Buf>, reopen: &mut F, from: u64, failures: &mut u32, next_segment: bool) -> Result<(Response, Segment), ()>
 where
     F: FnMut(u64) -> Result<(Response, Segment), String>,
 {
-    while *failures < RETRIES {
+    while *failures < RETRIES && !buf.done() {
         *failures += 1;
         if !next_segment || *failures > 1 {
             std::thread::sleep(Duration::from_secs(1 << (*failures - 1)));
         }
-        if Arc::strong_count(buf) == 1 {
+        if Arc::strong_count(buf) == 1 || buf.done() {
             return Err(());
         }
         match reopen(from) {
@@ -354,6 +381,14 @@ mod tests {
         st.done = done;
         drop(st);
         b.cv.notify_all();
+    }
+
+    #[test]
+    fn reconnect_timeout_wakes_reader_without_waiting_for_reopen() {
+        let buf = Arc::new(Buf::new().unwrap());
+        let _timer = reconnect_timer(&buf, 0, Duration::ZERO);
+        assert!(buf.reader().read(&mut [0]).is_err());
+        assert!(buf.done() && buf.error().is_some());
     }
 
     #[test]

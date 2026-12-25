@@ -216,10 +216,22 @@ fn rename_bundle(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+fn backup_paths(app: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    std::iter::once(old_path(app)).chain((1..).map(move |n| app.with_extension(format!("yamusic-update-backup-{n}.app"))))
+}
+
+#[cfg(target_os = "macos")]
 fn replace_bundle(app: &Path, new: &Path, launch: impl FnOnce() -> Res<()>) -> Res<()> {
-    let old = old_path(app);
-    // Сначала занимаем путь резервной копии без перезаписи чужого файла.
-    rename_bundle(new, &old, RENAME_EXCL).map_err(|e| format!("не удалось подготовить {}: {e}", old.display()))?;
+    // После сбоя до записи маркера старую копию нельзя отличить от чужого файла.
+    let mut paths = backup_paths(app);
+    let old = loop {
+        let path = paths.next().unwrap();
+        match rename_bundle(new, &path, RENAME_EXCL) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("не удалось подготовить {}: {e}", path.display())),
+        }
+    };
     if let Err(e) = rename_bundle(app, &old, RENAME_SWAP) {
         let _ = rename_bundle(&old, new, RENAME_EXCL);
         return Err(format!("не удалось заменить .app: {e}"));
@@ -333,14 +345,31 @@ pub fn install(r: &Release, mut on_progress: impl FnMut(u64, u64)) -> Res<()> {
 pub fn cleanup() {
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(app) = bundle_path(&exe) else { return };
-    let old = old_path(app);
-    if !old.symlink_metadata().is_ok_and(|m| m.is_dir())
-        || !old.join(BACKUP_MARKER).symlink_metadata().is_ok_and(|m| m.is_file())
-    {
-        return;
-    }
-    if let Err(e) = std::fs::remove_dir_all(&old) {
-        yamusic_core::config::log(format!("не удалось удалить резервную копию: {e}"));
+    cleanup_backups(app);
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_backups(app: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (Some(parent), Some(stem)) = (app.parent(), app.file_stem()) else { return };
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(suffix) = name.as_bytes().strip_prefix(stem.as_bytes())
+            .and_then(|s| s.strip_prefix(b".yamusic-update-backup"))
+            .and_then(|s| s.strip_suffix(b".app")) else { continue };
+        // Только ненумерованная копия или -1, -2, … в точности как в backup_paths.
+        if !suffix.is_empty() && !matches!(suffix, [b'-', b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit)) {
+            continue;
+        }
+        let old = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) || !old.join(BACKUP_MARKER).symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&old) {
+            yamusic_core::config::log(format!("не удалось удалить резервную копию: {e}"));
+        }
     }
 }
 
@@ -396,20 +425,49 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    fn cleanup_skips_gaps_unrelated_bundles_and_symlinks() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = std::env::temp_dir().join(format!("yamusic-cleanup-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let app = dir.join("Музыка.test.app");
+        let marked = |path: &Path| {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join(BACKUP_MARKER), []).unwrap();
+        };
+        let backup = |n| backup_paths(&app).nth(n).unwrap();
+        marked(&backup(0));
+        marked(&backup(4));
+        let foreign = dir.join("Другая.yamusic-update-backup-2.app");
+        marked(&foreign);
+        symlink(&foreign, backup(5)).unwrap();
+        fs::create_dir(backup(6)).unwrap();
+        symlink(foreign.join(BACKUP_MARKER), backup(6).join(BACKUP_MARKER)).unwrap();
+        let invalid = ["-0", "-01", "-1x", "--2", "-"].map(|s| app.with_extension(format!("yamusic-update-backup{s}.app")));
+        for path in &invalid {
+            marked(path);
+        }
+        cleanup_backups(&app);
+        assert!(!backup(0).exists() && !backup(4).exists());
+        assert!(foreign.is_dir() && backup(5).is_symlink() && backup(6).is_dir());
+        assert!(invalid.iter().all(|p| p.is_dir()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn bundle_swap_preserves_backup_and_rolls_back_launch_failure() {
         use std::fs;
         let dir = std::env::temp_dir().join(format!("yamusic-swap-{}", std::process::id()));
         let app = dir.join("Музыка.app");
         let new = dir.join("stage/new.app");
-        let old = old_path(&app);
+        let orphan = old_path(&app);
         fs::create_dir(&dir).unwrap();
         fs::create_dir(&app).unwrap();
         fs::create_dir_all(&new).unwrap();
         fs::write(app.join("old"), []).unwrap();
         fs::write(new.join("new"), []).unwrap();
-        fs::create_dir(&old).unwrap();
-        assert!(replace_bundle(&app, &new, || panic!()).is_err());
-        fs::remove_dir(&old).unwrap();
+        fs::create_dir(&orphan).unwrap();
+        let old = backup_paths(&app).nth(1).unwrap();
         let failed = replace_bundle(&app, &new, || {
             assert!(app.join("new").is_file());
             assert!(old.join("old").is_file());
@@ -423,6 +481,9 @@ mod tests {
         assert!(app.join("new").is_file());
         assert!(old.join("old").is_file());
         assert!(old.join(BACKUP_MARKER).is_file());
+        cleanup_backups(&app);
+        assert!(!old.exists());
+        assert!(orphan.is_dir());
         fs::remove_dir_all(dir).unwrap();
     }
 
