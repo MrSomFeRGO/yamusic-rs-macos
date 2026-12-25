@@ -15,6 +15,12 @@ use yamusic_core::player::trailer::{Tick, Trailer};
 use super::{with_ctx, App, CTX, Ctx, Icons, Page};
 use super::shell::notifier;
 
+/// Обе кнопки HQ в Classic используют 2 для включённого режима. В API это 0.
+/// Обратное преобразование такое же, оптимальное качество (1) не меняется.
+pub(super) fn quality_value(classic: bool, value: u8) -> u8 {
+    if classic { 2 - value.min(2) } else { value }
+}
+
 thread_local! {
     static VOLUME_SAVE: Timer = Timer::default();
 }
@@ -441,7 +447,7 @@ impl Ctx {
         } else {
             app.set_eq_gains(ModelRc::from(Rc::new(VecModel::from(c.eq_gains.to_vec()))));
         }
-        app.set_quality(c.quality as i32);
+        app.set_quality(quality_value(app.get_classic(), c.quality) as i32);
         yamusic_core::api::QUALITY.store(c.quality, std::sync::atomic::Ordering::Relaxed);
         c.save();
     }
@@ -666,7 +672,7 @@ pub(super) fn bind(app: &App, player: &Player) {
     });
     app.on_set_quality(|q| {
         with_ctx(|c| {
-            c.st.borrow_mut().cfg.quality = q.clamp(0, 2) as u8;
+            c.st.borrow_mut().cfg.quality = quality_value(c.ui().global::<App>().get_classic(), q.clamp(0, 2) as u8);
             c.apply_eq();
         })
     });
@@ -758,4 +764,11 @@ pub(super) fn bind(app: &App, player: &Player) {
         yamusic_core::audio::eq::PRESETS.iter().map(|p| SharedString::from(p.0)).collect::<Vec<_>>(),
     ))));
     with_ctx(|c| c.apply_eq());
+}
+
+#[cfg(test)]
+#[test]
+fn classic_hq_maps_to_excellent_without_changing_modern() {
+    assert_eq!([0, 1, 2].map(|q| quality_value(true, q)), [2, 1, 0]);
+    assert_eq!([0, 1, 2].map(|q| quality_value(false, q)), [0, 1, 2]);
 }
