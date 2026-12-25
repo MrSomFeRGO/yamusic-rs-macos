@@ -393,7 +393,18 @@ pub(super) fn on_key(code: KeyCode, pressed: bool, repeat: bool) -> bool {
     let command = mac_shortcut(code, MODS.get());
     #[cfg(not(target_os = "macos"))]
     let command = false;
-    let mut done = command || capture(code);
+    let mut close_changelog = false;
+    if code == KeyCode::Escape {
+        with_ctx(|c| {
+            let ui = c.ui();
+            let app = ui.global::<App>();
+            close_changelog = app.get_changelog_open();
+            if close_changelog && !repeat {
+                app.invoke_close_changelog();
+            }
+        });
+    }
+    let mut done = command || close_changelog || capture(code);
     #[cfg(target_os = "macos")]
     if command && !repeat {
         with_ctx(|c| {
@@ -403,7 +414,7 @@ pub(super) fn on_key(code: KeyCode, pressed: bool, repeat: bool) -> bool {
                 KeyCode::KeyW => app.invoke_close(),
                 KeyCode::KeyM => app.invoke_minimize(),
                 KeyCode::KeyQ => super::shell::quit(),
-                KeyCode::KeyF | KeyCode::Comma if !app.get_logged_out() => {
+                KeyCode::KeyF | KeyCode::Comma if !app.get_logged_out() && !app.get_changelog_open() => {
                     if app.get_mini() {
                         app.invoke_toggle_mini();
                     }
@@ -500,7 +511,9 @@ impl Ctx {
     fn close_top(&self) -> bool {
         let ui = self.ui();
         let app = ui.global::<App>();
-        if app.get_submenu_open() >= 0 {
+        if app.get_changelog_open() {
+            app.invoke_close_changelog();
+        } else if app.get_submenu_open() >= 0 {
             app.set_submenu_open(-1);
         } else if app.get_menu_open() {
             app.set_menu_open(false);
@@ -514,8 +527,6 @@ impl Ctx {
             app.set_account_open(false);
         } else if app.get_shortcuts_open() {
             app.set_shortcuts_open(false);
-        } else if app.get_changelog_open() {
-            app.invoke_close_changelog();
         } else if app.get_about_open() {
             app.set_about_open(false);
         } else if app.get_overview_open() {

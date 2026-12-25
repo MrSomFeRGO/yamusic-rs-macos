@@ -66,11 +66,12 @@ impl Ctx {
         if std::mem::replace(&mut self.st.borrow_mut().classic.radio.requested, true) {
             return;
         }
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let tiles = net.api.radio_dashboard();
             let stations = net.api.radio_stations();
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| {
+                crate::gui::with_session(generation, |c| {
                     match tiles {
                         Ok(tiles) => c.st.borrow_mut().classic.radio.tiles = tiles,
                         Err(e) => log(format!("rotor/stations/dashboard: {e}")),

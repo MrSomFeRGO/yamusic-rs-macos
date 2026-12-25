@@ -16,7 +16,7 @@ use yamusic_core::player::{Cmd, Loudness};
 
 use crate::platform::sys;
 
-use super::{keys, state, with_ctx, App, Ctx, Page, T, Theme};
+use super::{keys, session, state, with_ctx, with_session, SESSION, App, Ctx, Page, T, Theme};
 use super::shell::{apply_mode, check_updates_now, clear_update};
 
 const DONATE_URL: &str = "https://pay.cloudtips.ru/p/befb620d";
@@ -37,8 +37,7 @@ impl Ctx {
 
     /// Показать экран входа и запросить код устройства; дальше поток ждёт подтверждения.
     pub(super) fn login_start(self: &Rc<Self>) {
-        static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = SESSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_logged_out(true);
@@ -46,11 +45,11 @@ impl Ctx {
         app.set_login_error(SharedString::new());
         let weak = self.ui.clone();
         std::thread::spawn(move || {
-            let alive = || GEN.load(Ordering::SeqCst) == gen;
+            let alive = move || session() == generation;
             let set = move |code: String, err: String| {
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = w.upgrade() {
+                    if let Some(ui) = w.upgrade().filter(|_| alive()) {
                         let app = ui.global::<App>();
                         let chars: Vec<SharedString> = code.chars().map(|c| SharedString::from(c.to_string())).collect();
                         app.set_login_code_chars(ModelRc::from(Rc::new(VecModel::from(chars))));
@@ -74,7 +73,7 @@ impl Ctx {
                     yamusic_core::api::auth::Poll::Pending => continue,
                     yamusic_core::api::auth::Poll::Failed(e) => return set(String::new(), format!("Вход не удался: {e}")),
                     yamusic_core::api::auth::Poll::Done(t) => {
-                        let _ = slint::invoke_from_event_loop(move || with_ctx(|c| c.login_done(t)));
+                        let _ = slint::invoke_from_event_loop(move || with_session(generation, |c| c.login_done(t)));
                         return;
                     }
                 }
@@ -91,6 +90,8 @@ impl Ctx {
             st.cfg.token = Some(t.access.clone());
             if t.refresh.is_some() {
                 st.cfg.refresh_token = t.refresh;
+            } else {
+                st.cfg.forget_refresh();
             }
             st.cfg.token_expires = t.expires_in.map(|s| yamusic_core::config::now_secs() + s);
             st.cfg.save();
@@ -112,11 +113,15 @@ impl Ctx {
         if expires > yamusic_core::config::now_secs() + 30 * 86400 {
             return;
         }
+        let generation = session();
         std::thread::spawn(move || match yamusic_core::api::auth::refresh(&refresh) {
             Ok(t) => {
                 let _ = slint::invoke_from_event_loop(move || {
-                    with_ctx(|c| {
+                    with_session(generation, |c| {
                         let mut st = c.st.borrow_mut();
+                        if st.cfg.refresh_token.as_ref() != Some(&refresh) || st.cfg.token.is_none() {
+                            return;
+                        }
                         st.cfg.token = Some(t.access);
                         if t.refresh.is_some() {
                             st.cfg.refresh_token = t.refresh;
@@ -149,11 +154,27 @@ impl Ctx {
             st.plus_warned = false;
             st.likes_private = false;
             st.uid.clear();
-            st.collection.pins.clear();
-            st.collection.liked_playlists.clear();
-            st.collection.pending_playlist_likes.clear();
-            st.collection.playlist_card_menu = None;
-            st.browse.play_target_request = st.browse.play_target_request.wrapping_add(1);
+            for stop in st.list.singles.values() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(d) = st.list.download.take() {
+                d.stop.store(true, Ordering::Relaxed);
+            }
+            st.profile_changes = None;
+            st.collection = Default::default();
+            st.artist = Default::default();
+            st.classic.radio = Default::default();
+            st.menu = Default::default();
+            st.wave.liked.clear();
+            st.wave.busy.clear();
+            st.wave.tune.clear();
+            st.wave.tune_seeds.clear();
+            st.wave.wheel.clear();
+            st.wave.wheel_seeds = None;
+            st.experiments.clear();
+            st.track_id = None;
+            st.playback = Default::default();
+            self.new_play_request();
             st.nav.history.clear();
             st.nav.forward.clear();
         }
@@ -161,9 +182,42 @@ impl Ctx {
         let app = ui.global::<App>();
         app.set_login(SharedString::new());
         app.set_avatar(Image::default());
+        app.set_cover(Image::default());
+        app.set_cover_big(Image::default());
+        app.set_queue(ModelRc::default());
+        app.set_suggest_open(false);
+        app.set_suggest_texts(ModelRc::default());
+        app.set_suggest_best(Default::default());
         app.set_pins(ModelRc::default());
+        app.set_menu_items(ModelRc::default());
+        app.set_submenu_open(-1);
+        app.set_menu_playlists(ModelRc::default());
+        app.set_menu_playlist_has(ModelRc::default());
+        app.set_playlists(ModelRc::default());
+        app.set_albums(ModelRc::default());
+        app.set_stash_tracks(ModelRc::default());
+        app.set_stash_cover(Image::default());
+        app.set_likes_cover(Image::default());
+        app.set_likes_preview(ModelRc::default());
+        app.set_playlist_tabs(ModelRc::default());
+        app.set_album_tabs(ModelRc::default());
+        app.set_vibe_rooms(ModelRc::default());
+        app.set_wheel(ModelRc::default());
+        app.set_wave_settings(ModelRc::default());
+        app.set_search_text(SharedString::new());
+        app.set_toast(SharedString::new());
+        app.set_plus(false);
+        app.set_less_ai(false);
+        yamusic_core::api::LESS_AI.store(false, Ordering::Relaxed);
+        self.dismiss_dialogs();
         app.set_fullscreen(false);
         self.navigate(Page::Wave, None, false);
+        {
+            let mut st = self.st.borrow_mut();
+            st.list = Default::default();
+            st.search = Default::default();
+            st.browse = Default::default();
+        }
         self.login_start();
     }
 
@@ -242,9 +296,13 @@ impl Ctx {
             "skin:modern" | "skin:classic" => {
                 let classic = id == "skin:classic";
                 app.set_classic(classic);
+                app.set_quality(super::player_ui::quality_value(classic, self.st.borrow().cfg.quality) as i32);
                 yamusic_core::api::CLASSIC.store(classic, Ordering::Relaxed);
                 super::shell::rescale(&ui, true);
                 let mut st = self.st.borrow_mut();
+                if let Some(net) = &st.net {
+                    net.refresh("collection");
+                }
                 st.cfg.skin = if classic { "classic" } else { "modern" }.to_string();
                 st.cfg.save();
             }
@@ -257,6 +315,9 @@ impl Ctx {
                 st.cfg.save();
             }
             "less-ai" => {
+                if let Some(changes) = &mut self.st.borrow_mut().profile_changes {
+                    changes.less_ai = true;
+                }
                 let on = !app.get_less_ai();
                 app.set_less_ai(on);
                 yamusic_core::api::LESS_AI.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -272,6 +333,7 @@ impl Ctx {
                 let Some(dir) = sys::pick_folder(ui.window(), &crate::i18n::tr("Папка для скачивания"), &cur) else { return };
                 app.set_download_dir(dir.clone().into());
                 let mut st = self.st.borrow_mut();
+                st.list.saved = None;
                 st.cfg.download_dir = dir;
                 st.cfg.save();
             }
@@ -410,41 +472,44 @@ impl Ctx {
         let dir = music_dir(&self.st.borrow().cfg);
         let flac = self.st.borrow().cfg.download_flac;
         let tid = t.id.clone();
+        if self.st.borrow().list.singles.contains_key(&tid) {
+            return;
+        }
+        let generation = session();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.st.borrow_mut().list.singles.insert(tid.clone(), stop.clone());
         self.set_track_dl_state(&tid, 2);
         self.toast(format!("Скачиваем «{}»", t.title));
         self.warn_no_plus();
         std::thread::spawn(move || {
             let vendor = concat!("yamusic-rs ", env!("CARGO_PKG_VERSION"));
-            match save_track(&api, &dir, &t, Naming::Plain, flac, vendor, &AtomicBool::new(false)) {
-                Ok(p) => {
-                    let _ = slint::invoke_from_event_loop(move || {
-                        with_ctx(|c| {
-                            c.set_track_dl_state(&tid, 1);
-                            c.toast_saved(&p);
-                        })
-                    });
+            let result = save_track(&api, &dir, &t, Naming::Plain, flac, vendor, &stop);
+            let saved = result.is_ok() || saved_already(&dir, &t, Naming::Plain);
+            let _ = slint::invoke_from_event_loop(move || with_session(generation, |c| {
+                c.st.borrow_mut().list.singles.remove(&tid);
+                if music_dir(&c.st.borrow().cfg) == dir {
+                    c.set_track_dl_state(&tid, i32::from(saved));
                 }
-                Err(e) => {
-                    let saved = saved_already(&dir, &t, Naming::Plain);
-                    let _ = slint::invoke_from_event_loop(move || with_ctx(|c| c.set_track_dl_state(&tid, i32::from(saved))));
-                    net.say(format!("Не удалось скачать: {e}"));
+                match result {
+                    Ok(p) => c.toast_saved(&p),
+                    Err(e) => net.say(format!("Не удалось скачать: {e}")),
                 }
-            }
+            }));
         });
     }
 
-    /// Скачать список в «Музыка/Яндекс Музыка/<папка>», по одному треку, с прогрессом.
     /// Скачать треки в папку с названием списка.
-    pub(super) fn download_list(self: &Rc<Self>, title: String, tracks: Vec<Track>) {
+    pub(super) fn download_list(self: &Rc<Self>, key: String, title: String, tracks: Vec<Track>) {
         let (folder, naming) = list_dir(None, &title);
-        self.download_tracks(folder, naming, tracks);
+        self.download_tracks(key, folder, naming, tracks);
     }
 
-    fn download_tracks(self: &Rc<Self>, folder: std::path::PathBuf, naming: Naming, tracks: Vec<Track>) {
+    fn download_tracks(self: &Rc<Self>, list_key: String, folder: std::path::PathBuf, naming: Naming, tracks: Vec<Track>) {
         if tracks.is_empty() {
             return;
         }
-        if let Some(stop) = self.st.borrow().download_stop() {
+        let Some(net) = self.st.borrow().net.clone() else { return };
+        if let Some(stop) = self.st.borrow().list.download.as_ref().and_then(|d| d.stop_for(&net.uid, Some(&list_key))) {
             stop.store(true, Ordering::Relaxed);
             return;
         }
@@ -452,9 +517,8 @@ impl Ctx {
             self.toast("Скачивание уже идёт");
             return;
         }
-        let Some(net) = self.st.borrow().net.clone() else { return };
+        let generation = session();
         let stop = Arc::new(AtomicBool::new(false));
-        let Some(list_key) = self.st.borrow().list.key.clone() else { return };
         let total = tracks.len();
         self.st.borrow_mut().list.download = Some(ListDownload {
             list_key: ListDownload::key(&net.uid, &list_key),
@@ -470,9 +534,9 @@ impl Ctx {
         let api = net.api.clone();
         let dir = music_dir(&self.st.borrow().cfg).join(folder);
         let flac = self.st.borrow().cfg.download_flac;
-        let report = |done: usize, active: Option<String>, mark: Option<(String, i32)>| {
+        let report = move |done: usize, active: Option<String>, mark: Option<(String, i32)>| {
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| {
+                with_session(generation, |c| {
                     let same = {
                         let mut st = c.st.borrow_mut();
                         let same = st.list.download.as_ref().is_some_and(|d| d.matches(&st.uid, st.list.key.as_deref()));
@@ -537,8 +601,8 @@ impl Ctx {
             } else {
                 format!("Скачано {ok} из {total}, не удалось {failed}: {}", dir.display())
             });
-            let _ = slint::invoke_from_event_loop(|| {
-                with_ctx(|c| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_session(generation, |c| {
                     let (same, active) = {
                         let mut st = c.st.borrow_mut();
                         let same = st.list.download.as_ref().is_some_and(|d| d.matches(&st.uid, st.list.key.as_deref()));
@@ -574,7 +638,8 @@ pub(super) fn bind(app: &App) {
             let Some(data) = c.list() else { return };
             let Data::List(l) = &*data else { return };
             let (folder, naming) = list_dir(l.album.as_ref().map(|a| a.artists.as_str()), &l.title);
-            c.download_tracks(folder, naming, l.tracks.clone());
+            let Some(key) = c.st.borrow().list.key.clone() else { return };
+            c.download_tracks(key, folder, naming, l.tracks.clone());
         })
     });
 }

@@ -1,5 +1,6 @@
 //! Синхронизация плеера с интерфейсом: нижняя панель, очередь, эквалайзер, тосты и трейлеры.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -14,6 +15,12 @@ use yamusic_core::player::trailer::{Tick, Trailer};
 
 use super::{with_ctx, App, CTX, Ctx, Icons, Page};
 use super::shell::notifier;
+
+/// Обе кнопки HQ в Classic используют 2 для включённого режима. В API это 0.
+/// Обратное преобразование такое же, оптимальное качество (1) не меняется.
+pub(super) fn quality_value(classic: bool, value: u8) -> u8 {
+    if classic { 2 - value.min(2) } else { value }
+}
 
 thread_local! {
     static VOLUME_SAVE: Timer = Timer::default();
@@ -56,6 +63,12 @@ pub(super) fn from_hsl(h: f32, s: f32, l: f32) -> Color {
 pub(super) fn player_tint(c: [u8; 3]) -> Color {
     let (h, s, _) = hsl(c);
     from_hsl(h, s, 20.0)
+}
+
+/// В начальном снимке сервера ещё нет правок, сделанных во время загрузки.
+fn merge_likes(current: &mut HashSet<String>, snapshot: impl IntoIterator<Item = String>, changed: HashSet<String>) {
+    current.retain(|key| changed.contains(key));
+    current.extend(snapshot.into_iter().filter(|key| !changed.contains(key)));
 }
 
 impl Ctx {
@@ -103,6 +116,8 @@ impl Ctx {
                 {
                     let mut st = self.st.borrow_mut();
                     st.cfg.forget_token();
+                    st.cfg.forget_refresh();
+                    st.cfg.token_expires = None;
                     st.cfg.save();
                 }
                 self.login_start();
@@ -113,7 +128,7 @@ impl Ctx {
         if app.get_page() == Page::Settings {
             app.set_discord_status(self.platform.discord_status().into());
         }
-        if s.status == Status::Ready && self.st.borrow().net.is_none() {
+        if s.status == Status::Ready && !app.get_logged_out() && self.st.borrow().net.is_none() {
             self.on_ready(&s.uid);
         }
 
@@ -206,9 +221,7 @@ impl Ctx {
                 app.set_tint(player_tint(c));
                 app.set_accent(rgb(c));
             }
-            if app.get_classic() {
-                app.set_cover_big(Image::default());
-            }
+            app.set_cover_big(Image::default());
             if app.get_fullscreen() || (app.get_mini() && app.get_classic()) {
                 self.load_cover_big();
             }
@@ -258,6 +271,7 @@ impl Ctx {
         let notify = notifier();
         let net = Net::new(Api::new(&token), uid.to_string(), notify);
         self.st.borrow_mut().net = Some(net.clone());
+        self.st.borrow_mut().profile_changes = Some(Default::default());
         self.st.borrow_mut().uid = uid.to_string();
         net.get("collection");
         let ui = self.ui();
@@ -269,6 +283,7 @@ impl Ctx {
         let weak = self.ui.clone();
         let api = net.api.clone();
         let uid = uid.to_string();
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let about = api.about();
             let pins = api.pins();
@@ -280,7 +295,7 @@ impl Ctx {
             let less_ai = settings.as_ref().and_then(|v| v.get("aiContentReductionEnabled").and_then(|b| b.as_bool()));
             let likes_private = settings.as_ref().and_then(|v| v.get("userMusicVisibility").and_then(|s| s.as_str())).map(|s| s == "private");
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| {
+                crate::gui::with_session(generation, |c| {
                     let Some(ui) = weak.upgrade() else { return };
                     let app = ui.global::<App>();
                     match about {
@@ -289,7 +304,7 @@ impl Ctx {
                             if let Some(url) = avatar {
                                 let w = weak.clone();
                                 c.images.get(&url, 100, move |img| {
-                                    if let Some(ui) = w.upgrade() {
+                                    if let Some(ui) = w.upgrade().filter(|_| crate::gui::session() == generation) {
                                         ui.global::<App>().set_avatar(img.clone());
                                     }
                                 });
@@ -297,20 +312,22 @@ impl Ctx {
                         }
                         Err(e) => log(format!("профиль: {e}")),
                     }
+                    let changes = c.st.borrow_mut().profile_changes.take().unwrap_or_default();
                     match pins {
-                        Ok(p) => c.set_pins(p),
+                        Ok(p) if !changes.pins => c.set_pins(p),
+                        Ok(_) => {}
                         Err(e) => log(format!("pins: {e}")),
                     }
                     match liked_albums {
-                        Ok(ids) => c.st.borrow_mut().collection.liked_albums = ids.into_iter().collect(),
+                        Ok(ids) => merge_likes(&mut c.st.borrow_mut().collection.liked_albums, ids, changes.albums),
                         Err(e) => log(format!("понравившиеся альбомы: {e}")),
                     }
                     match liked_playlists {
-                        Ok(keys) => c.st.borrow_mut().collection.liked_playlists = keys.into_iter().collect(),
+                        Ok(keys) => merge_likes(&mut c.st.borrow_mut().collection.liked_playlists, keys, changes.playlists),
                         Err(e) => log(format!("понравившиеся плейлисты: {e}")),
                     }
                     match liked_waves {
-                        Ok(keys) => c.st.borrow_mut().wave.liked = keys,
+                        Ok(keys) => merge_likes(&mut c.st.borrow_mut().wave.liked, keys, changes.waves),
                         Err(e) => log(format!("волны в Коллекции: {e}")),
                     }
                     match experiments {
@@ -318,12 +335,26 @@ impl Ctx {
                         Err(e) => log(format!("эксперименты: {e}")),
                     }
                     c.update_playlist_cards();
-                    if let Some(on) = less_ai {
+                    if app.get_page() == Page::List {
+                        if let Some(Data::List(list)) = c.list().as_deref() {
+                            if let Some(a) = &list.album {
+                                app.set_list_liked(c.st.borrow().collection.liked_albums.contains(&a.id));
+                            } else if let Some(p) = &list.playlist {
+                                app.set_list_liked(c.st.borrow().collection.liked_playlists.contains(&target::playlist(&p.uid, &p.kind)));
+                            }
+                        }
+                    } else if let Some(key) = c.chart_target() {
+                        app.set_chart_liked(c.st.borrow().collection.liked_playlists.contains(&key));
+                    }
+                    if let Some(on) = less_ai.filter(|_| !changes.less_ai) {
                         yamusic_core::api::LESS_AI.store(on, std::sync::atomic::Ordering::Relaxed);
                         app.set_less_ai(on);
                     }
-                    if let Some(private) = likes_private {
+                    if let Some(private) = likes_private.filter(|_| !changes.privacy) {
                         c.st.borrow_mut().likes_private = private;
+                        if app.get_page() == Page::List && app.get_menu_open() && c.st.borrow().list.key.as_deref() == Some("likes") {
+                            Self::set_menu_checked(&ui, "list-private", private);
+                        }
                     }
                 })
             });
@@ -363,10 +394,16 @@ impl Ctx {
         }
     }
 
+    /// Любая явная команда отменяет ещё не загруженный источник.
+    pub(super) fn playback_command(&self, cmd: Cmd) {
+        self.new_play_request();
+        self.player.send(cmd);
+    }
+
     /// Пользователь что-то включил: показать плеер и снять с паузы.
     pub(super) fn start(self: &Rc<Self>) {
         self.st.borrow_mut().started = true;
-        self.player.send(Cmd::Resume);
+        self.playback_command(Cmd::Resume);
         self.st.borrow_mut().track_id = None;
         self.sync_player();
         self.warn_no_plus();
@@ -380,7 +417,7 @@ impl Ctx {
         let same_playlist = matches!(&playing.source, Source::List { kind: ListKind::Playlist, id: current, .. } if current == id);
         if playing.track.as_ref().map(|t| t.id.as_str()) == tracks.get(start).map(|t| t.id.as_str())
             && (kind != ListKind::Playlist || same_playlist) {
-            self.player.send(Cmd::PlayPause);
+            self.playback_command(Cmd::PlayPause);
             if playing.paused {
                 self.warn_no_plus();
             }
@@ -446,7 +483,7 @@ impl Ctx {
         } else {
             app.set_eq_gains(ModelRc::from(Rc::new(VecModel::from(c.eq_gains.to_vec()))));
         }
-        app.set_quality(c.quality as i32);
+        app.set_quality(quality_value(app.get_classic(), c.quality) as i32);
         yamusic_core::api::QUALITY.store(c.quality, std::sync::atomic::Ordering::Relaxed);
         drop(st);
         self.st.borrow_mut().cfg.save();
@@ -455,16 +492,15 @@ impl Ctx {
 
     pub(super) fn like(self: &Rc<Self>, t: Track) {
         let Some(net) = self.st.borrow().net.clone() else { return };
+        let generation = crate::gui::session();
         self.player.send(Cmd::LikeTrack(t, Some(Box::new(move |track, liked, result| {
             if let Err(e) = result {
                 net.say(format!("Лайк не сохранился: {e}"));
                 return;
             }
             net.like_saved(track, liked);
-            let (track, uid) = (track.clone(), net.uid.clone());
-            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
-                if c.st.borrow().uid == uid { c.like_toast(&track, liked); }
-            }));
+            let track = track.clone();
+            let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| c.like_toast(&track, liked)));
         }))));
     }
 
@@ -527,10 +563,12 @@ impl Ctx {
     pub(super) fn play_trailer(self: &Rc<Self>, path: String) {
         let Some(net) = self.st.borrow().net.clone() else { return };
         let api = net.api.clone();
+        let request = self.new_play_request();
         std::thread::spawn(move || {
             let res = api.trailer(&path);
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| match res {
+                    _ if c.play_request.get() != request => {}
                     Ok((title, tracks)) => {
                         c.st.borrow_mut().playback.trailer = Some(Trailer::new(tracks.iter().map(|t| t.id.clone()).collect()));
                         c.player.send(Cmd::PlayList {
@@ -575,7 +613,7 @@ pub(super) fn bind(app: &App, player: &Player) {
         let started = CTX.with(|c| c.borrow().as_ref().map(|c| c.st.borrow().started)).unwrap_or(true);
         if started {
             let paused = p.state().paused;
-            p.send(Cmd::PlayPause);
+            with_ctx(|c| c.playback_command(Cmd::PlayPause));
             if paused {
                 with_ctx(|c| c.warn_no_plus());
             }
@@ -583,10 +621,8 @@ pub(super) fn bind(app: &App, player: &Player) {
             with_ctx(|c| c.start());
         }
     });
-    let p = player.clone();
-    app.on_next(move || p.send(Cmd::Next));
-    let p = player.clone();
-    app.on_prev(move || p.send(Cmd::Prev));
+    app.on_next(|| with_ctx(|c| c.playback_command(Cmd::Next)));
+    app.on_prev(|| with_ctx(|c| c.playback_command(Cmd::Prev)));
     app.on_seek(|seconds| with_ctx(|c| {
         if let Some(position) = c.player.seek(seconds) {
             c.ui().global::<App>().set_position(position);
@@ -648,7 +684,7 @@ pub(super) fn bind(app: &App, player: &Player) {
         VOLUME_SAVE.with(|t| t.start(TimerMode::SingleShot, Duration::from_millis(500), || with_ctx(|c| c.st.borrow_mut().cfg.save())));
     });
     app.on_format_time(|s| if yamusic_core::api::CLASSIC.load(std::sync::atomic::Ordering::Relaxed) { super::classic::m_ss(s as u64) } else { mmss(s) }.into());
-    app.on_jump_queue(|i| with_ctx(|c| c.player.send(Cmd::Jump(i.max(0) as usize))));
+    app.on_jump_queue(|i| with_ctx(|c| c.playback_command(Cmd::Jump(i.max(0) as usize))));
     app.on_open_current_album(|| {
         with_ctx(|c| {
             // Как у оригинала: страница альбома и справа карточка играющего трека (#188).
@@ -672,7 +708,7 @@ pub(super) fn bind(app: &App, player: &Player) {
     });
     app.on_set_quality(|q| {
         with_ctx(|c| {
-            c.st.borrow_mut().cfg.quality = q.clamp(0, 2) as u8;
+            c.st.borrow_mut().cfg.quality = quality_value(c.ui().global::<App>().get_classic(), q.clamp(0, 2) as u8);
             c.apply_eq();
         })
     });
@@ -764,4 +800,19 @@ pub(super) fn bind(app: &App, player: &Player) {
         yamusic_core::audio::eq::PRESETS.iter().map(|p| SharedString::from(p.0)).collect::<Vec<_>>(),
     ))));
     with_ctx(|c| c.apply_eq());
+}
+
+#[cfg(test)]
+#[test]
+fn classic_hq_maps_to_excellent_without_changing_modern() {
+    assert_eq!([0, 1, 2].map(|q| quality_value(true, q)), [2, 1, 0]);
+    assert_eq!([0, 1, 2].map(|q| quality_value(false, q)), [0, 1, 2]);
+}
+
+#[cfg(test)]
+#[test]
+fn late_snapshot_preserves_both_directions_of_local_edits() {
+    let mut liked = HashSet::from(["added".to_string()]);
+    merge_likes(&mut liked, ["removed".into(), "other".into()], HashSet::from(["added".into(), "removed".into()]));
+    assert_eq!(liked, HashSet::from(["added".into(), "other".into()]));
 }

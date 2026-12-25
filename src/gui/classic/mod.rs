@@ -220,9 +220,10 @@ impl Ctx {
 
     fn load_suggest(&self, text: String) {
         let Some(net) = self.st.borrow().net.clone() else { return };
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let Ok((best, texts)) = net.api.search_suggest(text.trim()) else { return };
-            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| c.show_suggest(&text, best, texts)));
+            let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| c.show_suggest(&text, best, texts)));
         });
     }
 

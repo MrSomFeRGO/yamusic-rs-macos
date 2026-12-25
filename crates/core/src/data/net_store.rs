@@ -322,7 +322,13 @@ impl Net {
 
     /// «Слушать» у исполнителя: все его треки по кругу, начиная с `start`.
     pub fn play_artist(&self, player: &Player, id: &str, name: &str, start: Option<String>) {
-        let (api, player, id, name, me) = (self.api.clone(), player.clone(), id.to_string(), name.to_string(), self.clone());
+        let player = player.clone();
+        self.load_artist_queue(id, name, start, move |cmd| player.send(cmd));
+    }
+
+    /// Вызывающий код может проверить актуальность запуска после загрузки треков.
+    pub fn load_artist_queue(&self, id: &str, name: &str, start: Option<String>, play: impl FnOnce(Cmd) + Send + 'static) {
+        let (api, id, name, me) = (self.api.clone(), id.to_string(), name.to_string(), self.clone());
         std::thread::spawn(move || match api.artist_tracks(&id) {
             Ok(tracks) => {
                 let start = match start {
@@ -332,7 +338,7 @@ impl Net {
                     },
                     None => 0,
                 };
-                player.send(Cmd::PlayList {
+                play(Cmd::PlayList {
                     source: Source::List { kind: ListKind::Artist, id, title: name },
                     tracks,
                     start,
@@ -345,6 +351,9 @@ impl Net {
 
     /// `what` — название для тоста: трек, альбом или плейлист целиком.
     pub fn add_to_playlist(&self, pl: &Playlist, tracks: Vec<Track>, what: String) {
+        if pl.uid != self.uid || self.uid.is_empty() {
+            return;
+        }
         let (me, pl) = (self.clone(), pl.clone());
         std::thread::spawn(move || match me.api.add_to_playlist(&me.uid, &pl.kind, &tracks) {
             Ok(()) => {

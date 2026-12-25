@@ -32,13 +32,14 @@ use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use state::State;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Ctx {
     ui: slint::Weak<AppWindow>,
     /// Лёгкий режим работы: без анимаций, кэши меньше.
     lite: Cell<bool>,
     player: Player,
+    play_request: Cell<u64>,
     places: Rc<Places>,
     platform: PlatformHandles,
     images: Images,
@@ -58,7 +59,26 @@ fn with_ctx(f: impl FnOnce(&Rc<Ctx>)) {
     }
 }
 
+/// Попытка входа и все запросы до следующего входа, в том числе в тот же аккаунт.
+static SESSION: AtomicU64 = AtomicU64::new(0);
+
+fn session() -> u64 {
+    SESSION.load(Ordering::Relaxed)
+}
+
+fn with_session(generation: u64, f: impl FnOnce(&Rc<Ctx>)) {
+    if session() == generation {
+        with_ctx(f);
+    }
+}
+
 impl Ctx {
+    fn new_play_request(&self) -> u64 {
+        let request = self.play_request.get().wrapping_add(1);
+        self.play_request.set(request);
+        request
+    }
+
     fn ui(&self) -> AppWindow {
         self.ui.upgrade().expect("окно живо")
     }
@@ -255,6 +275,7 @@ pub fn run(start_hidden: bool) -> Result<(), slint::PlatformError> {
         ui: ui.as_weak(),
         lite: Cell::new(lite),
         player: player.clone(),
+        play_request: Cell::new(0),
         places: places.clone(),
         platform,
         images: Images::new(lite),

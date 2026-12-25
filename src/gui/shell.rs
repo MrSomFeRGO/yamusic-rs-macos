@@ -160,12 +160,12 @@ fn window_maximized(w: &slint::Window) -> bool {
 }
 
 thread_local! {
-    static MOVED: Timer = Timer::default();
+    static REPAINT: Timer = Timer::default();
 }
 
-/// Окно сдвинули: перерисовать целиком, когда его перестанут двигать.
-fn after_move() {
-    MOVED.with(|t| {
+/// Перерисовать целиком, когда размер и положение окна перестанут меняться.
+fn schedule_repaint() {
+    REPAINT.with(|t| {
         t.start(TimerMode::SingleShot, Duration::from_millis(150), || with_ctx(|c| full_repaint(&c.ui())));
     });
 }
@@ -329,7 +329,7 @@ fn finish_reveal(weak: slint::Weak<AppWindow>, first: bool, tries: u32) {
         keep_on_screen(ui.window());
     }
     sys::raise(ui.window());
-    Timer::single_shot(Duration::from_millis(150), || with_ctx(|c| full_repaint(&c.ui())));
+    schedule_repaint();
 }
 
 
@@ -773,8 +773,8 @@ fn install_media(ui: &AppWindow, player: &Player) {
             MediaEvent::Play if !s.playing => app.invoke_play_pause(),
             MediaEvent::Pause if s.playing => app.invoke_play_pause(),
             MediaEvent::Play | MediaEvent::Pause => {}
-            MediaEvent::Next => p.send(Cmd::Next),
-            MediaEvent::Prev => p.send(Cmd::Prev),
+            MediaEvent::Next => app.invoke_next(),
+            MediaEvent::Prev => app.invoke_prev(),
             MediaEvent::Seek(sec) => p.send(Cmd::Seek(sec)),
             MediaEvent::SeekBy(sec) => p.send(Cmd::Seek((s.position + sec).max(0.0))),
             MediaEvent::Volume(v) => app.invoke_set_volume(v),
@@ -818,7 +818,6 @@ fn install_media(ui: &AppWindow, player: &Player) {
 #[cfg(any(windows, target_os = "linux"))]
 fn install_tray(ui: &AppWindow, player: &Player) {
     let weak = ui.as_weak();
-    let p = player.clone();
     platform::tray::install(
         move |e| {
             use platform::tray::Event;
@@ -844,8 +843,8 @@ fn install_tray(ui: &AppWindow, player: &Player) {
                 }
                 Event::Show => reveal(&ui),
                 Event::PlayPause => ui.global::<App>().invoke_play_pause(),
-                Event::Prev => p.send(Cmd::Prev),
-                Event::Next => p.send(Cmd::Next),
+                Event::Prev => ui.global::<App>().invoke_prev(),
+                Event::Next => ui.global::<App>().invoke_next(),
                 Event::Updates => check_updates_now(&ui),
                 Event::Terms => sys::open_url("https://yandex.ru/legal/music_mobile_agreement/"),
                 Event::Recommendations => sys::open_url("https://music.yandex.ru/legal/recommendations/ru/#music"),
@@ -1104,6 +1103,14 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
     ui.window().on_winit_window_event(|_w, ev| {
         use slint::winit_030::EventResult;
         use winit::event::{ElementState, MouseButton, WindowEvent};
+        if let WindowEvent::Occluded(hidden) = ev {
+            with_ctx(|c| {
+                c.st.borrow_mut().wave.vibe.occluded = *hidden;
+                let s = c.player.state();
+                let playing = s.playing && c.st.borrow().started;
+                c.sync_vibe_anim(playing, s.track.as_ref().and_then(|t| t.color));
+            });
+        }
         match ev {
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(_w.scale_factor() as f64);
@@ -1165,8 +1172,8 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
                 after_dpi_change();
                 EventResult::Propagate
             }
-            WindowEvent::Moved(_) => {
-                after_move();
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                schedule_repaint();
                 EventResult::Propagate
             }
             // Кадры, нарисованные до того, как окно показано и растянуто, теряются (i3 — #87,
@@ -1177,11 +1184,7 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
                 if cfg!(target_os = "macos") {
                     _w.request_redraw();
                 }
-                Timer::single_shot(Duration::from_millis(150), || with_ctx(|c| full_repaint(&c.ui())));
-                EventResult::Propagate
-            }
-            WindowEvent::Resized(_) => {
-                Timer::single_shot(Duration::from_millis(150), || with_ctx(|c| full_repaint(&c.ui())));
+                schedule_repaint();
                 EventResult::Propagate
             }
             _ => EventResult::Propagate,
@@ -1200,7 +1203,8 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
         with_ctx(|c| {
             let ui = c.ui();
             let app = ui.global::<App>();
-            if app.get_fullscreen() && app.get_fs_mode() == 2 && app.get_playing() {
+            if app.get_fullscreen() && app.get_fs_mode() == 2 && app.get_playing()
+                && !c.st.borrow().wave.vibe.occluded && sys::is_shown(ui.window()) {
                 c.update_lyric_current(c.player.state().position);
             }
         })

@@ -1,7 +1,7 @@
 //! Страница «Моей волны»: настройки, колесо, живое пятно и силуэт исполнителя.
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::{Color, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, VecModel};
 use yamusic_core::api::wave::{is_activity, station_likable, station_sharable};
@@ -141,12 +141,13 @@ impl Ctx {
             ui.global::<App>().set_wave_settings_open(true);
         }
         let activity = self.player.state().source.station().filter(|s| s.starts_with("activity:")).map(String::from);
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let groups = net.api.wave_setting_groups();
             let mut current = net.api.wave_settings();
             current.extend(activity);
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| match groups {
+                crate::gui::with_session(generation, |c| match groups {
                     Ok(groups) => c.set_wave_settings(groups, &current),
                     Err(e) => log(format!("rotor/wave/settings: {e}")),
                 })
@@ -243,10 +244,11 @@ impl Ctx {
             return;
         }
         self.st.borrow_mut().wave.wheel_seeds = Some(seeds.clone());
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let wheel = net.api.wheel(&seeds);
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| match wheel {
+                crate::gui::with_session(generation, |c| match wheel {
                     Ok(w) if c.st.borrow().wave.wheel_seeds.as_ref() == Some(&seeds) => c.set_wheel(w),
                     Ok(_) => {}
                     Err(e) => log(format!("wheel: {e}")),
@@ -327,6 +329,7 @@ impl Ctx {
         let seeds = vec![station.clone()];
         let name = if title.is_empty() { header.clone() } else { title.clone() };
         let header = header.clone();
+        let generation = crate::gui::session();
         match key {
             "pin" => {
                 let target = format!("station:{station}");
@@ -338,7 +341,7 @@ impl Ctx {
                     let r = net.api.pin(&target, pin);
                     let pins = r.as_ref().ok().and_then(|_| net.api.pins().ok());
                     let _ = slint::invoke_from_event_loop(move || {
-                        with_ctx(|c| {
+                        crate::gui::with_session(generation, |c| {
                             c.st.borrow_mut().wave.busy.remove("pin");
                             if let Err(e) = r {
                                 log(format!("закреп волны: {e}"));
@@ -365,7 +368,7 @@ impl Ctx {
                     let r = net.api.like_wave(&seeds, !liked);
                     let fresh = r.as_ref().ok().and_then(|_| net.api.liked_waves().ok());
                     let _ = slint::invoke_from_event_loop(move || {
-                        with_ctx(|c| {
+                        crate::gui::with_session(generation, |c| {
                             c.st.borrow_mut().wave.busy.remove("like");
                             match r {
                                 Ok(()) => {
@@ -388,7 +391,7 @@ impl Ctx {
                 std::thread::spawn(move || {
                     let r = net.api.share_wave(&seeds);
                     let _ = slint::invoke_from_event_loop(move || {
-                        with_ctx(|c| {
+                        crate::gui::with_session(generation, |c| {
                             c.st.borrow_mut().wave.busy.remove("share");
                             match r {
                                 Ok(url) => {
@@ -409,6 +412,9 @@ impl Ctx {
 
     fn set_wave_liked(&self, wave: &str, liked: bool) {
         let mut st = self.st.borrow_mut();
+        if let Some(changes) = &mut st.profile_changes {
+            changes.waves.insert(wave.to_string());
+        }
         if liked {
             st.wave.liked.insert(wave.to_string());
         } else {
@@ -422,39 +428,40 @@ impl Ctx {
             return;
         }
         let key = (playing, if playing { color } else { None });
-        if self.st.borrow().wave.vibe_key == Some(key) && self.st.borrow().wave.blob_src.is_some() {
+        let changed = self.st.borrow_mut().wave.vibe_key.replace(key) != Some(key);
+        if !changed && self.st.borrow().wave.blob_src.is_some() {
             return;
         }
         let ui = self.ui();
         let app = ui.global::<App>();
         let bucket = vibe_bucket(color);
-        let stops: Vec<Color> = if playing {
-            bucket.4.iter().map(|c| rgb(*c)).collect()
-        } else {
-            vec![Color::from_rgb_u8(0, 0, 0); 16]
-        };
-        app.set_vibe_edge(stops[11]);
-        app.set_vibe_stops(ModelRc::from(Rc::new(VecModel::from(stops))));
-        let Some(src) = self.st.borrow().wave.blob_src.clone() else {
-            if std::mem::replace(&mut self.st.borrow_mut().wave.blob_requested, true) {
+        if changed {
+            let stops: Vec<Color> = if playing {
+                bucket.4.iter().map(|c| rgb(*c)).collect()
+            } else {
+                vec![Color::from_rgb_u8(0, 0, 0); 16]
+            };
+            app.set_vibe_edge(stops[11]);
+            app.set_vibe_stops(ModelRc::from(Rc::new(VecModel::from(stops))));
+        }
+        let src = self.st.borrow().wave.blob_src.clone();
+        let Some(src) = src else {
+            if self.st.borrow().wave.blob_retry.is_some_and(|at| Instant::now() < at) || self.images.pending(BLOB_URL, 400) {
                 return;
             }
-            let w = self.ui.clone();
+            self.st.borrow_mut().wave.blob_retry = Some(Instant::now() + Duration::from_secs(60));
             self.images.get(BLOB_URL, 400, move |img| {
                 with_ctx(|c| {
                     c.st.borrow_mut().wave.blob_src = img.to_rgba8();
                     c.st.borrow_mut().wave.vibe_key = None;
-                    if let Some(ui) = w.upgrade() {
-                        ui.global::<App>().set_blob(img.clone());
-                    }
+                    c.ui().global::<App>().set_blob(img.clone());
                     let s = c.player.state();
-                    let color = s.track.as_ref().and_then(|t| t.color);
-                    c.sync_vibe(s.playing && c.st.borrow().started, color);
+                    let playing = s.playing && c.st.borrow().started;
+                    c.sync_vibe(playing, s.track.as_ref().and_then(|t| t.color));
                 })
             });
             return;
         };
-        self.st.borrow_mut().wave.vibe_key = Some(key);
         if playing {
             app.set_blob(recolor(&src, bucket.4[2]));
         } else {
@@ -479,7 +486,7 @@ impl Ctx {
         let shown = sys::is_shown(w) && !sys::is_minimized(w);
         #[cfg(not(any(windows, target_os = "macos")))]
         let shown = w.is_visible();
-        let visible = sys::created(w) && shown && !app.get_fullscreen() && !app.get_mini();
+        let visible = sys::created(w) && shown && !self.st.borrow().wave.vibe.occluded && !app.get_fullscreen() && !app.get_mini();
         app.set_vibe_anim(on);
         if !mounted && self.st.borrow().wave.vibe.handle.is_none() {
             return;

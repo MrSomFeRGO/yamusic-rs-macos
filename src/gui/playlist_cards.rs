@@ -151,6 +151,9 @@ impl Ctx {
     fn set_playlist_liked(&self, target: &str, liked: bool) {
         {
             let mut st = self.st.borrow_mut();
+            if let Some(changes) = &mut st.profile_changes {
+                changes.playlists.insert(target.to_string());
+            }
             if liked {
                 st.collection.liked_playlists.insert(target.to_string());
             } else {
@@ -210,6 +213,9 @@ impl Ctx {
     fn set_album_liked(&self, id: &str, liked: bool) {
         {
             let mut st = self.st.borrow_mut();
+            if let Some(changes) = &mut st.profile_changes {
+                changes.albums.insert(id.to_string());
+            }
             if liked {
                 st.collection.liked_albums.insert(id.to_string());
             } else {
@@ -232,12 +238,13 @@ impl Ctx {
         let liked = !self.st.borrow().collection.liked_albums.contains(id);
         self.set_album_liked(id, liked);
         let (id, kind, title, cover) = (id.to_string(), kind.to_string(), title.to_string(), cover.map(String::from));
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let saved = net.api.like_entity(&net.uid, "albums", &id, !liked);
             if saved.is_ok() {
                 net.refresh("collection");
             }
-            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| match saved {
+            let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| match saved {
                 Ok(()) if is_nonmusic(&kind) => c.subscribe_toast(&kind, &title, &id, cover.as_deref(), liked),
                 Ok(()) => c.toast(if liked { format!("«{title}» в коллекции") } else { format!("«{title}» удалён из коллекции") }),
                 Err(e) => {

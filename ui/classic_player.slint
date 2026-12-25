@@ -366,10 +366,12 @@ export component ClassicMenu inherits Rectangle {
                 height: 44px;
                 text: p;
                 has-icon: false;
-                checked: App.menu-playlist-has[i];
+                checked: i < App.menu-playlist-has.length && App.menu-playlist-has[i];
                 clicked => {
-                    root.close();
-                    App.menu-playlist(i);
+                    if i < App.menu-playlist-has.length {
+                        root.close();
+                        App.menu-playlist(i);
+                    }
                 }
             }
         }

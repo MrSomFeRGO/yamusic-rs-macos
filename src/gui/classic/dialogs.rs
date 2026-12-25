@@ -2,10 +2,11 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use slint::{ComponentHandle, Image, ModelRc, SharedString};
 use yamusic_core::api::{target, Playlist, Track};
-use yamusic_core::data::net_store::{Data, Net};
+use yamusic_core::data::net_store::Data;
 
 use super::super::covers::{self, CoverModel};
 use super::super::{with_ctx, App, AppWindow, Ctx, Dialogs, Page, PickItem};
@@ -16,7 +17,9 @@ struct Pick {
     title: String,
     playlists: Vec<Playlist>,
     /// `kind` плейлистов, где трек уже есть.
-    has: Vec<String>,
+    has: Option<Vec<String>>,
+    data: Option<Arc<Data>>,
+    request: Arc<()>,
     filter: String,
 }
 
@@ -78,26 +81,11 @@ impl Ctx {
 
     /// Окно «Добавить в плейлист» для треков.
     pub(in crate::gui) fn open_picker(self: &Rc<Self>, tracks: Vec<Track>, title: String) {
-        let Some(net) = self.st.borrow().net.clone() else { return };
-        if let [t] = tracks.as_slice() {
-            let (id, uid) = (t.id.clone(), self.st.borrow().uid.clone());
-            std::thread::spawn(move || {
-                let Some(kinds) = own_kinds(&net) else { return };
-                let Ok(has) = net.api.playlists_with_track(&uid, &kinds, &id) else { return };
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_ctx(|c| {
-                        PICK.with_borrow_mut(|p| {
-                            if matches!(p.tracks.as_slice(), [t] if t.id == id) {
-                                p.has = has;
-                            }
-                        });
-                        c.show_picker();
-                    });
-                });
-            });
-        }
         PICK.set(Pick { tracks, title, ..Pick::default() });
-        self.ui().global::<Dialogs>().set_picker_open(true);
+        let ui = self.ui();
+        let d = ui.global::<Dialogs>();
+        d.set_picker(ModelRc::default());
+        d.set_picker_open(true);
         self.show_picker();
     }
 
@@ -107,7 +95,37 @@ impl Ctx {
         let Data::Playlists(all) = &*data else { return };
         let uid = self.st.borrow().uid.clone();
         let own: Vec<Playlist> = all.iter().filter(|p| p.uid == uid && p.kind != "3").cloned().collect();
-        let (has, filter) = PICK.with_borrow(|p| (p.has.clone(), p.filter.to_lowercase()));
+        // Список мог ещё не загрузиться к моменту открытия окна.
+        let check = PICK.with_borrow_mut(|p| {
+            if p.data.as_ref().is_some_and(|old| Arc::ptr_eq(old, &data)) {
+                return None;
+            }
+            p.data = Some(data);
+            p.request = Arc::new(());
+            p.has = None;
+            let [track] = p.tracks.as_slice() else { return None };
+            Some((track.id.clone(), p.request.clone()))
+        });
+        if let Some((id, request)) = check.filter(|_| !own.is_empty()) {
+            let generation = crate::gui::session();
+            let kinds: Vec<_> = own.iter().map(|p| p.kind.clone()).collect();
+            std::thread::spawn(move || {
+                let result = net.api.playlists_with_track(&uid, &kinds, &id);
+                let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| {
+                    if !c.ui().global::<Dialogs>().get_picker_open() || !PICK.with_borrow(|p| Arc::ptr_eq(&p.request, &request)) {
+                        return;
+                    }
+                    match result {
+                        Ok(has) => {
+                            PICK.with_borrow_mut(|p| p.has = Some(has));
+                            c.show_picker();
+                        }
+                        Err(e) => net.say(format!("Не удалось проверить плейлисты: {e}")),
+                    }
+                }));
+            });
+        }
+        let (has, filter) = PICK.with_borrow(|p| (p.has.clone().unwrap_or_default(), p.filter.to_lowercase()));
         let mut rows = Vec::new();
         if let Some(Data::Collection(c)) = self.collection().as_deref() {
             let (_, (item, covers)) = self.classic_likes(c);
@@ -132,6 +150,9 @@ impl Ctx {
     }
 
     fn pick(self: &Rc<Self>, id: &str) {
+        if id != LIKES && PICK.with_borrow(|p| p.tracks.len() == 1 && p.has.is_none()) {
+            return;
+        }
         self.ui().global::<Dialogs>().set_picker_open(false);
         let Some(net) = self.st.borrow().net.clone() else { return };
         let picked = PICK.take();
@@ -139,7 +160,7 @@ impl Ctx {
             for t in picked.tracks.into_iter().filter(|t| !self.player.is_liked(&t.id)) {
                 self.like(t);
             }
-        } else if picked.has.iter().any(|kind| kind == id) {
+        } else if picked.has.iter().flatten().any(|kind| kind == id) {
             self.toast("Трек уже есть в этом плейлисте");
         } else if let Some(pl) = picked.playlists.iter().find(|p| p.kind == id) {
             net.add_to_playlist(pl, picked.tracks, picked.title);
@@ -149,7 +170,7 @@ impl Ctx {
     /// Новый плейлист с треками из окна. Название, которое уже есть, выбирает тот плейлист.
     fn pick_new(self: &Rc<Self>, title: &str) {
         let title = title.trim().to_string();
-        if title.is_empty() {
+        if title.is_empty() || PICK.with_borrow(|p| p.data.is_none()) {
             return;
         }
         let same = PICK.with_borrow(|p| p.playlists.iter().find(|p| p.title == title).map(|p| p.kind.clone()));
@@ -172,6 +193,8 @@ impl Ctx {
     pub(in crate::gui) fn open_prompt(&self, kind: &str) {
         let ui = self.ui();
         let (app, d) = (ui.global::<App>(), ui.global::<Dialogs>());
+        let Some((uid, playlist, _)) = self.own_playlist() else { return };
+        self.st.borrow_mut().list.prompt_playlist = Some((uid, playlist));
         let title = app.get_list_title();
         let (text, value) = match kind {
             "rename" => (crate::i18n::tr("Измените название плейлиста {0}"), title.clone()),
@@ -183,12 +206,29 @@ impl Ctx {
         d.set_prompt(kind.into());
     }
 
+    pub(in crate::gui) fn dismiss_dialogs(&self) {
+        let ui = self.ui();
+        let d = ui.global::<Dialogs>();
+        self.st.borrow_mut().list.prompt_playlist = None;
+        d.set_prompt(SharedString::new());
+        d.set_prompt_value(SharedString::new());
+        d.set_picker_open(false);
+        d.set_picker(ModelRc::default());
+        d.set_lyrics_open(false);
+        PICK.set(Pick::default());
+        LYRICS.set(None);
+    }
+
     fn accept_prompt(self: &Rc<Self>, text: &str) {
         let ui = self.ui();
         let d = ui.global::<Dialogs>();
         let kind = d.get_prompt();
         d.set_prompt(SharedString::new());
         d.set_prompt_value(SharedString::new());
+        let target = self.st.borrow_mut().list.prompt_playlist.take();
+        if kind != "create" && (target.is_none() || target != self.own_playlist().map(|(uid, kind, _)| (uid, kind))) {
+            return;
+        }
         match kind.as_str() {
             "create" if !text.trim().is_empty() => self.create_playlist(text.trim().to_string()),
             "rename" => self.list_save("name", text.to_string()),
@@ -215,7 +255,9 @@ impl Ctx {
         let ui = self.ui();
         let d = ui.global::<Dialogs>();
         if !d.get_prompt().is_empty() {
+            self.st.borrow_mut().list.prompt_playlist = None;
             d.set_prompt(SharedString::new());
+            d.set_prompt_value(SharedString::new());
         } else if d.get_picker_open() {
             d.set_picker_open(false);
         } else if d.get_lyrics_open() {
@@ -225,12 +267,6 @@ impl Ctx {
         }
         true
     }
-}
-
-fn own_kinds(net: &Net) -> Option<Vec<String>> {
-    let data = net.get("playlists")?;
-    let Ok(Data::Playlists(all)) = data.as_deref() else { return None };
-    Some(all.iter().filter(|p| p.uid == net.uid).map(|p| p.kind.clone()).collect())
 }
 
 pub(in crate::gui) fn register(ui: &AppWindow) {

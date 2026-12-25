@@ -1,6 +1,5 @@
 //! Страница списка треков: плейлист, альбом, «Мне нравится», фильтр и редактирование.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -52,6 +51,7 @@ impl Ctx {
                             return;
                         }
                     }
+                    self.st.borrow_mut().list.saved = None;
                     self.show_list_header(l);
                     self.track_card_list_loaded(l);
                     self.apply_filter();
@@ -127,7 +127,19 @@ impl Ctx {
                 app.set_list_own(mine);
                 if let Some(p) = p {
                     let key = target::playlist(&p.uid, &p.kind);
-                    app.set_list_liked(self.st.borrow().collection.liked_playlists.contains(&key));
+                    let mut st = self.st.borrow_mut();
+                    let refreshed = st.collection.visibility.get(&key).is_some_and(|v| {
+                        !v.saving && st.list.shown.as_ref().is_none_or(|d| !v.stale.ptr_eq(&Arc::downgrade(d)))
+                    });
+                    if refreshed {
+                        st.collection.visibility.remove(&key);
+                    }
+                    let liked = st.collection.liked_playlists.contains(&key);
+                    drop(st);
+                    if refreshed && app.get_menu_open() && self.list_target().as_ref() == Some(&key) {
+                        Self::set_menu_checked(&ui, "list-private", p.private);
+                    }
+                    app.set_list_liked(liked);
                     if p.likes > 0 {
                         app.set_list_likes(group_digits(p.likes).into());
                     }
@@ -211,6 +223,7 @@ impl Ctx {
                 } else {
                     0
                 };
+                self.list_covers.borrow_mut().shift(pos, true);
                 self.tracks.insert(pos, item);
             }
         } else {
@@ -218,7 +231,10 @@ impl Ctx {
             if visible { st.list.view.remove(pos); }
             for index in &mut st.list.view[pos..] { *index -= 1; }
             drop(st);
-            if visible { self.tracks.remove(pos); }
+            if visible {
+                self.list_covers.borrow_mut().shift(pos, false);
+                self.tracks.remove(pos);
+            }
         }
         true
     }
@@ -234,28 +250,22 @@ impl Ctx {
             .filter(|(_, t)| t.matches(&q))
             .map(|(i, _)| i)
             .collect();
-        // Строка с тем же треком на прежнем месте обложку заново не попросит (#261).
-        let loaded: HashMap<SharedString, Image> = self.tracks.iter().filter(|r| r.cover.size().width > 0).map(|r| (r.id, r.cover)).collect();
-        let root = crate::gui::modals::music_dir(&self.st.borrow().cfg);
         let (folder, naming) = list_dir(l.album.as_ref().map(|a| a.artists.as_str()), &l.title);
-        let dir = root.join(folder);
-        let stems = saved_stems(&dir);
-        let root_stems = if dir == root { Default::default() } else { saved_stems(&root) };
-        let active_id = {
-            let st = self.st.borrow();
-            st.list.download.as_ref().filter(|d| d.matches(&st.uid, st.list.key.as_deref())).and_then(|d| d.active_id.clone())
-        };
+        if self.st.borrow().list.saved.is_none() {
+            let root = crate::gui::modals::music_dir(&self.st.borrow().cfg);
+            self.st.borrow_mut().list.saved = Some((saved_stems(&root.join(folder)), saved_stems(&root)));
+        }
+        let st = self.st.borrow();
+        let (stems, root_stems) = st.list.saved.as_ref().unwrap();
+        let active_id = st.list.download.as_ref().filter(|d| d.matches(&st.uid, st.list.key.as_deref())).and_then(|d| d.active_id.as_deref());
         let mut items: Vec<TrackItem> = view
             .iter()
             .map(|&i| {
                 let t = &l.tracks[i];
                 let mut item = self.track_item(t);
-                if let Some(cover) = loaded.get(&item.id) {
-                    item.cover = cover.clone();
-                }
-                item.dl_state = if active_id.as_deref() == Some(t.id.as_str()) {
+                item.dl_state = if active_id == Some(t.id.as_str()) || st.list.singles.contains_key(&t.id) {
                     2
-                } else if is_saved_in(&stems, t, naming) || is_saved_in(&root_stems, t, Naming::Plain) {
+                } else if is_saved_in(stems, t, naming) || is_saved_in(root_stems, t, Naming::Plain) {
                     1
                 } else {
                     0
@@ -263,6 +273,7 @@ impl Ctx {
                 item
             })
             .collect();
+        drop(st);
         // «Диск N» — строка той же высоты, что и трек, поэтому строка трека сдвигается на число
         // заголовков над ней, а счёт треков после заголовка идёт снова с 1. Только когда видны
         // все треки: поиска по альбому нет.
@@ -289,6 +300,13 @@ impl Ctx {
         album_about::set_episode_dates(l, &view, &mut items);
         self.ui().global::<App>().set_list_disks(ModelRc::from(Rc::new(VecModel::from(heads))));
         self.st.borrow_mut().list.view = view;
+        // Slint не запросит обложку повторно, если id строки остался тем же (#261).
+        self.list_covers.borrow_mut().retain(|i| {
+            let Some(item) = items.get_mut(i) else { return false };
+            let Some(old) = self.tracks.row_data(i).filter(|old| old.id == item.id) else { return false };
+            item.cover = old.cover;
+            true
+        });
         self.tracks.set_vec(items);
         self.sync_list_download();
         self.update_list_current();
@@ -306,6 +324,9 @@ impl Ctx {
 
     /// Обновить значок скачивания (0 — нет, 1 — скачан, 2 — качается) у строк с `track_id`.
     pub(in crate::gui) fn set_track_dl_state(&self, track_id: &str, state: i32) {
+        if state == 1 {
+            self.st.borrow_mut().list.saved = None;
+        }
         for i in 0..self.tracks.row_count() {
             if let Some(mut row) = self.tracks.row_data(i) {
                 if row.id == track_id && row.dl_state != state {
@@ -360,7 +381,7 @@ impl Ctx {
     /// «Слушать» в шапке списка.
     pub(in crate::gui) fn play_header(self: &Rc<Self>) {
         if self.ui().global::<App>().get_list_source() {
-            self.player.send(Cmd::PlayPause);
+            self.playback_command(Cmd::PlayPause);
         } else {
             self.play_list(0);
         }
@@ -382,7 +403,7 @@ impl Ctx {
         let model = self.tracks.clone();
         self.images.get_shown(&url, size, move |img| {
             with_ctx(|c| {
-                if c.view_track(i).is_some_and(|x| x.id == t.id) {
+                if c.list_covers.borrow().contains(i) && c.view_track(i).is_some_and(|x| x.id == t.id) {
                     if let Some(mut row) = model.row_data(i) {
                         row.cover = img.clone();
                         model.set_row_data(i, row);
@@ -399,7 +420,7 @@ impl Ctx {
             return;
         }
         if self.ui().global::<App>().get_list_current() == i as i32 {
-            self.player.send(Cmd::PlayPause);
+            self.playback_command(Cmd::PlayPause);
             return;
         }
         let start = self.st.borrow().list.view.get(i).copied().unwrap_or(0);
@@ -472,6 +493,7 @@ impl Ctx {
             let shown = if text.is_empty() { format!("{} ...", crate::i18n::tr("Добавить описание")) } else { text.clone() };
             app.set_list_desc(shown.into());
         }
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             match net.api.set_playlist_field(&uid, &kind, field, &text) {
                 Ok(()) => {}
@@ -481,7 +503,7 @@ impl Ctx {
                 }
             }
             Self::refresh_playlist(&net, &uid, &kind);
-            Self::reload_pins(&net);
+            Self::reload_pins(&net, generation);
         });
     }
 
@@ -490,6 +512,7 @@ impl Ctx {
         let Some(net) = self.st.borrow().net.clone() else { return };
         let ui = self.ui();
         let Some(path) = sys::pick_image(ui.window(), &crate::i18n::tr("Изменить обложку")) else { return };
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let res = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
                 // Ограничение оригинала: файл до 20 МБ.
@@ -502,7 +525,7 @@ impl Ctx {
                 net.say(format!("{}: {e}", crate::i18n::tr("Не удалось изменить обложку плейлиста")));
             }
             Self::refresh_playlist(&net, &uid, &kind);
-            Self::reload_pins(&net);
+            Self::reload_pins(&net, generation);
         });
     }
 
@@ -578,15 +601,14 @@ impl Ctx {
             self.set_pins(p);
         }
         self.go_back();
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             if let Err(e) = net.api.delete_playlist(&uid, &kind) {
                 net.say(format!("{}: {e}", crate::i18n::tr("Не удалось удалить плейлист")));
             }
             net.refresh("playlists");
             net.refresh("collection");
-            if let Ok(p) = net.api.pins() {
-                let _ = slint::invoke_from_event_loop(move || with_ctx(|c| c.set_pins(p)));
-            }
+            Self::reload_pins(&net, generation);
         });
     }
 

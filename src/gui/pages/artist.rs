@@ -101,39 +101,103 @@ impl Ctx {
         self.update_source(&s.source);
     }
 
+    pub(in crate::gui) fn play_artist(self: &Rc<Self>, id: &str, name: &str, start: Option<String>) {
+        let Some(net) = self.st.borrow().net.clone() else { return };
+        let request = self.new_play_request();
+        net.load_artist_queue(id, name, start, move |cmd| {
+            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
+                if c.play_request.get() == request {
+                    c.player.send(cmd);
+                    c.start();
+                }
+            }));
+        });
+    }
+
     fn load_disliked_artists(self: &Rc<Self>) {
         if self.st.borrow().artist.disliked.is_some() {
             return;
         }
         let Some(net) = self.st.borrow().net.clone() else { return };
         let uid = self.st.borrow().uid.clone();
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let Ok(list) = net.api.disliked_artists(&uid) else { return };
-            let ids = list.into_iter().map(|a| a.id).collect();
-            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| c.st.borrow_mut().artist.disliked = Some(ids)));
+            let mut ids: std::collections::HashSet<_> = list.into_iter().map(|a| a.id).collect();
+            let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| {
+                let mut st = c.st.borrow_mut();
+                for (id, disliked) in st.artist.dislike_changes.drain() {
+                    if disliked {
+                        ids.insert(id);
+                    } else {
+                        ids.remove(&id);
+                    }
+                }
+                st.artist.disliked.get_or_insert(ids);
+            }));
         });
     }
 
-    pub(in crate::gui) fn toggle_artist_dislike(self: &Rc<Self>, id: String, name: String) {
-        let disliked = {
-            let mut st = self.st.borrow_mut();
-            let set = st.artist.disliked.get_or_insert_default();
-            let disliked = !set.remove(&id);
-            if disliked {
-                set.insert(id.clone());
-            }
-            disliked
-        };
-        if disliked && self.st.borrow_mut().artist.liked.remove(&id) {
-            self.ui().global::<App>().set_ar_liked(false);
-        }
+    pub(in crate::gui) fn artist_disliked(&self, id: &str) -> bool {
+        let st = self.st.borrow();
+        st.artist.disliked.as_ref().map_or_else(|| st.artist.dislike_changes.get(id) == Some(&true), |set| set.contains(id))
+    }
+
+    pub(in crate::gui) fn artist_reaction(&self, id: String, name: String, dislike: bool) {
         let Some(net) = self.st.borrow().net.clone() else { return };
-        let uid = self.st.borrow().uid.clone();
-        std::thread::spawn(move || match net.api.dislike_artist(&uid, &id, !disliked) {
-            Ok(()) if disliked => net.say(format!("{name}: не нравится")),
-            Ok(()) => net.say(format!("{name} убран из «Не нравится»")),
-            Err(e) => net.say(format!("Не удалось сохранить: {e}")),
+        let generation = crate::gui::session();
+        let was_disliked = self.artist_disliked(&id);
+        let was_liked = {
+            let mut st = self.st.borrow_mut();
+            if !st.artist.pending.insert(id.clone()) {
+                return;
+            }
+            st.artist.liked.contains(&id)
+        };
+        let remove = if dislike { was_disliked } else { was_liked };
+        self.set_artist_reaction(&id, !dislike && !remove, dislike && !remove);
+        std::thread::spawn(move || {
+            let result = if dislike {
+                net.api.dislike_artist(&net.uid, &id, remove)
+            } else {
+                net.api.like_entity(&net.uid, "artists", &id, remove)
+            };
+            let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| {
+                c.st.borrow_mut().artist.pending.remove(&id);
+                match result {
+                    Err(e) => {
+                        c.set_artist_reaction(&id, was_liked, was_disliked);
+                        net.say(format!("Не удалось сохранить: {e}"));
+                    }
+                    Ok(()) if dislike && remove => net.say(format!("{name} убран из «Не нравится»")),
+                    Ok(()) if dislike => net.say(format!("{name}: не нравится")),
+                    Ok(()) if remove => net.say(format!("{name} удалён из коллекции")),
+                    Ok(()) => net.say(format!("{name} в коллекции")),
+                }
+            }));
         });
+    }
+
+    fn set_artist_reaction(&self, id: &str, liked: bool, disliked: bool) {
+        let mut st = self.st.borrow_mut();
+        if liked {
+            st.artist.liked.insert(id.to_string());
+        } else {
+            st.artist.liked.remove(id);
+        }
+        if let Some(set) = &mut st.artist.disliked {
+            if disliked {
+                set.insert(id.to_string());
+            } else {
+                set.remove(id);
+            }
+        } else {
+            st.artist.dislike_changes.insert(id.to_string(), disliked);
+        }
+        drop(st);
+        if self.current_artist().is_some_and(|(current, _)| current == id) {
+            self.ui().global::<App>().set_ar_liked(liked);
+        }
     }
 }
 
@@ -143,12 +207,9 @@ pub(super) fn bind(app: &App) {
         with_ctx(|c| {
             let Some((id, name)) = c.current_artist() else { return };
             if c.ui().global::<App>().get_ar_source() {
-                return c.player.send(Cmd::PlayPause);
+                return c.playback_command(Cmd::PlayPause);
             }
-            if let Some(net) = c.st.borrow().net.clone() {
-                net.play_artist(&c.player, &id, &name, None);
-            }
-            c.start();
+            c.play_artist(&id, &name, None);
         })
     });
     app.on_artist_play_track(|i| {
@@ -159,12 +220,9 @@ pub(super) fn bind(app: &App) {
             let state = c.player.state();
             if matches!(&state.source, Source::List { kind: ListKind::Artist, id: current, .. } if current == &id)
                 && state.track.as_ref().is_some_and(|track| track.id == track_id) {
-                return c.player.send(Cmd::PlayPause);
+                return c.playback_command(Cmd::PlayPause);
             }
-            if let Some(net) = c.st.borrow().net.clone() {
-                net.play_artist(&c.player, &id, &name, Some(track_id));
-            }
-            c.start();
+            c.play_artist(&id, &name, Some(track_id));
         })
     });
     app.on_artist_like_track(|i| {
@@ -176,24 +234,7 @@ pub(super) fn bind(app: &App) {
     app.on_artist_like(|| {
         with_ctx(|c| {
             let Some((id, name)) = c.current_artist() else { return };
-            let liked = !c.st.borrow().artist.liked.contains(&id);
-            if liked {
-                c.st.borrow_mut().artist.liked.insert(id.clone());
-                if let Some(d) = c.st.borrow_mut().artist.disliked.as_mut() {
-                    d.remove(&id);
-                }
-            } else {
-                c.st.borrow_mut().artist.liked.remove(&id);
-            }
-            c.ui().global::<App>().set_ar_liked(liked);
-            let Some(net) = c.st.borrow().net.clone() else { return };
-            std::thread::spawn(move || {
-                match net.api.like_entity(&net.uid, "artists", &id, !liked) {
-                    Ok(()) if liked => net.say(format!("{name} в коллекции")),
-                    Ok(()) => net.say(format!("{name} удалён из коллекции")),
-                    Err(e) => net.say(format!("Не удалось сохранить: {e}")),
-                }
-            });
+            c.artist_reaction(id, name, false);
         })
     });
     app.on_artist_pin(|| {

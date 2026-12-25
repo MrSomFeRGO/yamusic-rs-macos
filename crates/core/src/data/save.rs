@@ -2,7 +2,10 @@
 
 use crate::api::{Api, Track, STOPPED};
 use crate::config::log;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 /// Имя файла или папки, которое Windows точно примет: без запрещённых и управляющих
@@ -103,17 +106,61 @@ pub fn is_saved_in(stems: &std::collections::HashSet<String>, t: &Track, naming:
         || stems.contains(&file_name_max(&format!("{} — {}", t.artists, t.title), 120).to_lowercase())
 }
 
-/// Скачать трек: сначала в `.part`, теги — в mp3 и FLAC, и только после этого переименовать в
-/// готовое имя. Обрыв оставит лишь `.part`, который следующая попытка перезапишет.
+// Расширение становится известно лишь после загрузки. Резервируем имя без него.
+static SAVING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+struct Download {
+    key: PathBuf,
+    part: PathBuf,
+    tagged: PathBuf,
+}
+
+impl Download {
+    fn reserve(dir: &Path, stem: &str) -> Result<Self, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let key = dir.canonicalize().map_err(|e| e.to_string())?.join(stem.to_lowercase());
+        if !SAVING.lock().unwrap().insert(key.clone()) {
+            return Err("файл уже скачивается".into());
+        }
+        // Даже после аварийного выхода и повторного использования PID не трогаем чужие файлы.
+        loop {
+            let tmp = dir.join(format!(".yamusic-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            match std::fs::create_dir(&tmp) {
+                Ok(()) => return Ok(Self { key, part: tmp.join("audio.part"), tagged: tmp.join("audio.tagged.part") }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    SAVING.lock().unwrap().remove(&key);
+                    return Err(e.to_string());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.part);
+        let _ = std::fs::remove_file(&self.tagged);
+        if let Some(dir) = self.part.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        SAVING.lock().unwrap().remove(&self.key);
+    }
+}
+
 /// Скачать трек в `dir`. Поднятый `stop` прерывает загрузку, недокачанный файл удаляется.
 pub fn save_track(api: &Api, dir: &std::path::Path, t: &Track, naming: Naming, flac: bool, vendor: &str, stop: &AtomicBool) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let stem = track_file_stem(t, naming);
-    let part = dir.join(format!("{stem}.part"));
+    let download = Download::reserve(dir, &stem)?;
+    let part = &download.part;
     let mut last = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_secs(2 * attempt));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err(STOPPED.into());
         }
         let url = || {
             if flac {
@@ -126,7 +173,7 @@ pub fn save_track(api: &Api, dir: &std::path::Path, t: &Track, naming: Naming, f
             // Без «Скачивать в FLAC» файл — mp3, даже если плеер играет lossless.
             api.mp3_url(&t.id, crate::api::QUALITY.load(std::sync::atomic::Ordering::Relaxed)).map(|link| link.url)
         };
-        match url().and_then(|u| api.download_to(&u, &part, stop)) {
+        match url().and_then(|u| api.download_to(&u, part, stop)) {
             Ok(n) if n > 0 => {
                 last.clear();
                 break;
@@ -140,66 +187,60 @@ pub fn save_track(api: &Api, dir: &std::path::Path, t: &Track, naming: Naming, f
         }
     }
     if !last.is_empty() {
-        let _ = std::fs::remove_file(&part);
         return Err(last);
     }
-    let finish = || -> Result<std::path::PathBuf, String> {
-        let mut head = [0u8; 16];
+    let mut head = [0u8; 16];
+    {
+        use std::io::Read as _;
+        let mut f = std::fs::File::open(part).map_err(|e| e.to_string())?;
+        let n = f.read(&mut head).map_err(|e| e.to_string())?;
+        if n < head.len() {
+            return Err("файл слишком короткий".into());
+        }
+    }
+    let ext = audio_ext(&head);
+    let path = dir.join(format!("{stem}.{ext}"));
+    let remux = flac && ext == "m4a";
+    let title = if t.version.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.version) };
+    let cover = if ext == "mp3" || remux { t.cover_url(400).and_then(|u| api.fetch_bytes(&u).ok()) } else { None };
+    if stop.load(Ordering::Relaxed) {
+        return Err(STOPPED.into());
+    }
+    let tags = super::tags::Tags { title: &title, artist: &t.artists, album: &t.album_title, year: t.year, track: t.position, cover: cover.as_deref() };
+    if remux {
+        let path = dir.join(format!("{stem}.flac"));
+        let tmp = &download.tagged;
+        match crate::audio::flac::from_mp4(part, tmp, super::tags::flac_blocks(&tags, vendor)) {
+            Ok(()) => {
+                std::fs::rename(tmp, &path).map_err(|e| e.to_string())?;
+                return Ok(path);
+            }
+            // Не разобрали MP4 — сохраним как .m4a, FLAC в нём тоже играется.
+            Err(e) => {
+                log(format!("flac {}: {e}", t.id));
+            }
+        }
+    }
+    if ext == "mp3" {
+        let tag = super::tags::id3(&tags);
+        let tagged = &download.tagged;
         {
-            use std::io::Read as _;
-            let mut f = std::fs::File::open(&part).map_err(|e| e.to_string())?;
-            let n = f.read(&mut head).map_err(|e| e.to_string())?;
-            if n < head.len() {
-                return Err("файл слишком короткий".into());
-            }
+            use std::io::{Read as _, Seek as _, Write as _};
+            let mut src = std::fs::File::open(part).map_err(|e| e.to_string())?;
+            let mut probe = vec![0u8; 10];
+            let _ = src.read(&mut probe);
+            let skip = super::tags::existing_id3_len(&probe) as u64;
+            src.seek(std::io::SeekFrom::Start(skip)).map_err(|e| e.to_string())?;
+            let mut out = std::fs::File::create(tagged).map_err(|e| e.to_string())?;
+            out.write_all(&tag).map_err(|e| e.to_string())?;
+            std::io::copy(&mut src, &mut out).map_err(|e| e.to_string())?;
+            out.sync_all().map_err(|e| e.to_string())?;
         }
-        let ext = audio_ext(&head);
-        let path = dir.join(format!("{stem}.{ext}"));
-        let remux = flac && ext == "m4a";
-        let title = if t.version.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.version) };
-        let cover = if ext == "mp3" || remux { t.cover_url(400).and_then(|u| api.fetch_bytes(&u).ok()) } else { None };
-        let tags = super::tags::Tags { title: &title, artist: &t.artists, album: &t.album_title, year: t.year, track: t.position, cover: cover.as_deref() };
-        if remux {
-            let path = dir.join(format!("{stem}.flac"));
-            let tmp = dir.join(format!("{stem}.flac.part"));
-            match crate::audio::flac::from_mp4(&part, &tmp, super::tags::flac_blocks(&tags, vendor)) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&part);
-                    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-                    return Ok(path);
-                }
-                // Не разобрали MP4 — сохраним как .m4a, FLAC в нём тоже играется.
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    log(format!("flac {}: {e}", t.id));
-                }
-            }
-        }
-        if ext == "mp3" {
-            let tag = super::tags::id3(&tags);
-            let tagged = dir.join(format!("{stem}.tagged.part"));
-            {
-                use std::io::{Read as _, Seek as _, Write as _};
-                let mut src = std::fs::File::open(&part).map_err(|e| e.to_string())?;
-                let mut probe = vec![0u8; 10];
-                let _ = src.read(&mut probe);
-                let skip = super::tags::existing_id3_len(&probe) as u64;
-                src.seek(std::io::SeekFrom::Start(skip)).map_err(|e| e.to_string())?;
-                let mut out = std::fs::File::create(&tagged).map_err(|e| e.to_string())?;
-                out.write_all(&tag).map_err(|e| e.to_string())?;
-                std::io::copy(&mut src, &mut out).map_err(|e| e.to_string())?;
-                out.sync_all().map_err(|e| e.to_string())?;
-            }
-            let _ = std::fs::remove_file(&part);
-            std::fs::rename(&tagged, &path).map_err(|e| e.to_string())?;
-        } else {
-            std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
-        }
-        Ok(path)
-    };
-    finish().inspect_err(|_| {
-        let _ = std::fs::remove_file(&part);
-    })
+        std::fs::rename(tagged, &path).map_err(|e| e.to_string())?;
+    } else {
+        std::fs::rename(part, &path).map_err(|e| e.to_string())?;
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -231,4 +272,23 @@ fn saved_stems_matches_plain_and_legacy_dash() {
     assert!(!is_saved_in(&stems, &mk("Empty", "Song"), Naming::Plain));
     assert!(!is_saved_in(&stems, &mk("Pending", "Song"), Naming::Plain));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn download_reserves_the_name_and_cleans_only_its_own_files() {
+    let dir = std::env::temp_dir();
+    let first = Download::reserve(&dir, "Song").unwrap();
+    assert!(Download::reserve(&dir.join("."), "song").is_err());
+    let other = Download::reserve(&dir, "Song.tagged").unwrap();
+    assert_ne!(first.tagged, other.part);
+    let part = first.part.clone();
+    let tagged = first.tagged.clone();
+    for file in [&part, &tagged, &other.part] {
+        std::fs::write(file, b"test").unwrap();
+    }
+    drop(first);
+    assert!(!part.exists() && !tagged.exists() && other.part.exists());
+    assert!(!part.parent().unwrap().exists());
+    assert!(Download::reserve(&dir, "Song").is_ok());
 }

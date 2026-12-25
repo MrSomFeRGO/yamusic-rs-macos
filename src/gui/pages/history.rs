@@ -147,6 +147,7 @@ impl Ctx {
         HS.with(|h| {
             let mut h = h.borrow_mut();
             h.shown = Some(data);
+            h.covers = covers::Recent::default();
             h.model = Some(model);
             (h.rows, h.ys, h.ends, h.tabs) = (rows, ys, ends, tabs);
         });
@@ -216,7 +217,12 @@ impl Ctx {
             _ => return,
         };
         let Some(uri) = uri else { return };
+        let model = Rc::downgrade(&model);
         self.images.get_shown(&yamusic_core::api::pic(&uri, size), size, move |img| {
+            let Some(model) = model.upgrade() else { return };
+            if !HS.with_borrow(|h| h.covers.contains(i) && h.model.as_ref().is_some_and(|m| Rc::ptr_eq(m, &model))) {
+                return;
+            }
             if let Some(mut r) = model.row_data(i) {
                 match r.kind {
                     1 => r.cover = img.clone(),

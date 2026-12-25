@@ -47,6 +47,7 @@ impl ListDownload {
 pub(super) struct VibeAnim {
     pub handle: Option<crate::vibe::Vibe>,
     pub mounted: bool,
+    pub occluded: bool,
     pub visible: Option<bool>,
     pub playing: Option<bool>,
     pub palette: Option<crate::vibe::Palette>,
@@ -85,7 +86,7 @@ pub(super) struct WaveUiState {
     /// Фото растворяется в фоне: следующий расчёт — когда закончится этот.
     pub cutout_busy: bool,
     pub blob_src: Option<SharedPixelBuffer<Rgba8Pixel>>,
-    pub blob_requested: bool,
+    pub blob_retry: Option<Instant>,
     pub vibe_key: Option<(bool, Option<[u8; 3]>)>,
     pub vibe: VibeAnim,
 }
@@ -104,6 +105,7 @@ pub(super) struct CollectionState {
     pub liked_playlists: HashSet<String>,
     pub pending_playlist_likes: HashMap<String, Arc<()>>,
     pub playlist_card_menu: Option<(String, String)>,
+    pub visibility: HashMap<String, Visibility>,
 }
 
 #[derive(Default)]
@@ -111,6 +113,9 @@ pub(super) struct ListState {
     pub key: Option<String>,
     pub shown: Option<Arc<Data>>,
     pub view: Vec<usize>,
+    pub saved: Option<(HashSet<String>, HashSet<String>)>,
+    pub singles: HashMap<String, Arc<AtomicBool>>,
+    pub prompt_playlist: Option<(String, String)>,
     /// Только что созданный плейлист: когда откроется, сразу править название.
     pub rename_key: Option<String>,
     /// Аккаунт и ключ списка, для которого можно отменить загрузку.
@@ -125,6 +130,8 @@ pub(super) struct ArtistState {
     pub liked: HashSet<String>,
     /// None, пока список не пришёл с сервера.
     pub disliked: Option<HashSet<String>>,
+    pub dislike_changes: HashMap<String, bool>,
+    pub pending: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -148,11 +155,39 @@ pub(super) struct BrowseState {
     /// Лендинг по скелету («Жанры», «Эпохи»): id скелета.
     pub landing_key: Option<String>,
     pub cards: HashMap<String, Vec<Card>>,
-    pub play_target_request: u64,
+}
+
+/// Пока запрос в пути, повторные нажатия меняют только желаемое состояние.
+pub(super) struct Visibility {
+    pub confirmed: bool,
+    pub desired: bool,
+    pub saving: bool,
+    /// До перечитывания с сервера не показываем старое значение из кэша.
+    pub stale: std::sync::Weak<Data>,
+}
+
+impl Visibility {
+    pub fn toggle(&mut self) -> bool {
+        self.desired = !self.desired;
+        !std::mem::replace(&mut self.saving, true)
+    }
+
+    pub fn finish(&mut self, sent: bool, success: bool) -> bool {
+        if success {
+            self.confirmed = sent;
+        }
+        self.saving = self.desired != sent;
+        if !self.saving {
+            self.desired = self.confirmed;
+        }
+        self.saving
+    }
 }
 
 #[derive(Default)]
 pub(super) struct MenuState {
+    pub playlist_data: Option<Arc<Data>>,
+    pub playlist_request: Arc<()>,
     pub track: Option<Track>,
     pub playlists: Vec<Playlist>,
     /// Картинка, у которой открыли меню «Скопировать изображение».
@@ -209,7 +244,18 @@ pub(super) struct ClassicState {
     pub sort: HashMap<String, String>,
 }
 
+#[derive(Default)]
+pub(super) struct ProfileChanges {
+    pub albums: HashSet<String>,
+    pub playlists: HashSet<String>,
+    pub waves: HashSet<String>,
+    pub pins: bool,
+    pub less_ai: bool,
+    pub privacy: bool,
+}
+
 pub(super) struct State {
+    pub profile_changes: Option<ProfileChanges>,
     pub cfg: Config,
     pub dark: bool,
     pub uid: String,
@@ -238,6 +284,7 @@ pub(super) struct State {
 impl State {
     pub(super) fn new(cfg: Config, dark: bool) -> Self {
         Self {
+            profile_changes: None,
             cfg,
             dark,
             uid: String::new(),
@@ -266,4 +313,21 @@ impl State {
         self.list.shown.as_ref()?;
         self.list.download.as_ref()?.stop_for(&self.uid, self.list.key.as_deref())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn privacy_writes_are_serial_and_rollback_to_last_success() {
+    let mut value = Visibility { confirmed: true, desired: true, saving: false, stale: Default::default() };
+    assert!(value.toggle());
+    assert!(!value.toggle());
+    assert!(value.finish(false, true));
+    assert!(value.desired);
+    assert!(!value.finish(true, false));
+    assert!(!value.desired);
+    assert!(value.toggle());
+    assert!(!value.toggle());
+    assert!(!value.toggle());
+    assert!(!value.finish(true, true));
+    assert!(value.desired);
 }

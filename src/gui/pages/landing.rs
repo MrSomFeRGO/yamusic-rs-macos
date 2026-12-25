@@ -90,11 +90,12 @@ fn afisha_size(px: u32) -> u32 {
     [100, 200, 400].into_iter().find(|&s| s >= px).unwrap_or(400)
 }
 
-/// Карточка блока лендинга для сетки «Смотреть всё».
+/// Ключ чарта не зависит от последнего открытого списка.
 fn chart_target(p: Option<&Playlist>) -> String {
     p.map_or_else(|| format!("playlist:{CHART_ID}"), |p| yamusic_core::api::target::playlist(&p.uid, &p.kind))
 }
 
+/// Карточка блока лендинга для сетки «Смотреть всё».
 fn grid_card(c: Card2) -> Card {
     Card { title: c.title, subtitle: c.subtitle, year: c.sub2, likes: c.likes, covers: c.covers, round: c.round, explicit: c.explicit, target: c.target, kind: c.kind, lines: Default::default() }
 }
@@ -553,23 +554,15 @@ impl Ctx {
             },
             "concert" => sys::open_url(&format!("https://music.yandex.ru/concert/{arg}")),
             "album" | "playlist" if play => self.play_target(target, title, None),
-            "artist" if play => {
-                let Some(net) = self.st.borrow().net.clone() else { return };
-                net.play_artist(&self.player, arg, title, None);
-                self.start();
-            }
+            "artist" if play => self.play_artist(arg, title, None),
             _ => self.open_target(target, title),
         }
     }
 
     /// Альбом или плейлист целиком с трека `from`, без него — с первого.
     pub(in crate::gui) fn play_target(self: &Rc<Self>, target: &str, title: &str, from: Option<Track>) {
-        let (net, request) = {
-            let mut st = self.st.borrow_mut();
-            let Some(net) = st.net.clone() else { return };
-            st.browse.play_target_request = st.browse.play_target_request.wrapping_add(1);
-            (net, st.browse.play_target_request)
-        };
+        let Some(net) = self.st.borrow().net.clone() else { return };
+        let request = self.new_play_request();
         let (target, title) = (target.to_string(), title.to_string());
         std::thread::spawn(move || {
             let res = match target.split(':').collect::<Vec<_>>().as_slice() {
@@ -579,7 +572,7 @@ impl Ctx {
             };
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
-                    if c.st.borrow().browse.play_target_request != request {
+                    if c.play_request.get() != request {
                         return;
                     }
                     match res {
@@ -601,12 +594,14 @@ impl Ctx {
     /// Карточка трека (`<id>:<альбом>`): альбом с этого трека, без альбома — один трек.
     pub(in crate::gui) fn play_track_card(self: &Rc<Self>, arg: &str) {
         let Some(net) = self.st.borrow().net.clone() else { return };
+        let request = self.new_play_request();
         let (id, album) = arg.split_once(':').unwrap_or((arg, ""));
         let (id, album) = (id.to_string(), album.to_string());
         std::thread::spawn(move || {
             let res = net.api.tracks(std::slice::from_ref(&id));
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| match res.map(|t| t.into_iter().next()) {
+                    _ if c.play_request.get() != request => {}
                     Ok(Some(t)) if album.is_empty() => c.play_tracks(vec![t.clone()], 0, ListKind::Tracks, "track-card", &t.title),
                     Ok(Some(t)) => c.play_target(&yamusic_core::api::target::album(&album), &t.album_title.clone(), Some(t)),
                     Ok(None) => {}
@@ -804,7 +799,7 @@ impl Ctx {
 
     fn chart_shuffle(self: &Rc<Self>) {
         if self.ui().global::<App>().get_chart_source() {
-            self.player.send(Cmd::PlayPause);
+            self.playback_command(Cmd::PlayPause);
             return;
         }
         let tracks = LS.with(|l| l.borrow().chart_tracks.clone());
@@ -866,6 +861,7 @@ impl Ctx {
         LS.with(|l| {
             let mut l = l.borrow_mut();
             l.chart_shown = None;
+            l.chart_tracks.clear();
             l.chart_playlist = None;
         });
         let ui = self.ui();
@@ -901,6 +897,7 @@ impl Ctx {
         }
         let Some(net) = self.st.borrow().net.clone() else { return };
         let cached = self.st.borrow().browse.cards.get(key.split(':').next().unwrap_or("")).cloned().unwrap_or_default();
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let (block, arg) = key.split_once(':').unwrap_or((key.as_str(), ""));
             let one = |r: Result<Vec<Card>, String>| r.map(|c| vec![(String::new(), c)]);
@@ -952,7 +949,7 @@ impl Ctx {
                 }
             };
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| {
+                crate::gui::with_session(generation, |c| {
                     let ui = c.ui();
                     let app = ui.global::<App>();
                     if app.get_page() != Page::Grid || c.st.borrow().browse.grid_key.as_deref() != Some(key.as_str())
@@ -1067,7 +1064,8 @@ pub(super) fn register(app: &App) {
         with_ctx(|c| {
             let tracks = LS.with(|l| l.borrow().chart_tracks.clone());
             let (_, title) = c.chart_id();
-            c.download_list(title, tracks);
+            let Some(key) = c.chart_target() else { return };
+            c.download_list(key, title, tracks);
         })
     });
     app.on_open_chart_menu(|x, y| with_ctx(|c| c.open_chart_menu(x, y)));
@@ -1128,4 +1126,12 @@ pub(super) fn register(app: &App) {
             c.show_grid_tab();
         })
     });
+}
+
+#[cfg(test)]
+#[test]
+fn chart_has_its_own_download_key_even_without_playlist_metadata() {
+    assert_eq!(chart_target(None), format!("playlist:{CHART_ID}"));
+    let chart = Playlist { uid: "12".into(), kind: "34".into(), ..Default::default() };
+    assert_eq!(chart_target(Some(&chart)), "playlist:12:34");
 }

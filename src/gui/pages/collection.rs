@@ -17,6 +17,9 @@ use crate::gui::covers::CoverModel;
 impl Ctx {
     pub(in crate::gui) fn set_pins(self: &Rc<Self>, pins: Vec<Pin>) {
         // Без изменений не пересобираем: обложки мигнули бы.
+        if let Some(changes) = &mut self.st.borrow_mut().profile_changes {
+            changes.pins = true;
+        }
         if self.st.borrow().collection.pins == pins {
             return;
         }
@@ -72,11 +75,12 @@ impl Ctx {
         if self.list_target().as_deref() == Some(target.as_str()) {
             app.set_pinned(pin);
         }
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             if let Err(e) = net.api.pin(&target, pin) {
                 net.say(format!("Не удалось закрепить: {e}"));
             }
-            Self::reload_pins(&net);
+            Self::reload_pins(&net, generation);
         });
     }
 
@@ -89,25 +93,27 @@ impl Ctx {
             return;
         }
         self.st.borrow_mut().collection.pins_checked = Some(now);
-        std::thread::spawn(move || Self::reload_pins(&net));
+        let generation = crate::gui::session();
+        std::thread::spawn(move || Self::reload_pins(&net, generation));
     }
 
-    pub(in crate::gui) fn reload_pins(net: &Net) {
+    pub(in crate::gui) fn reload_pins(net: &Net, generation: u64) {
         if let Ok(p) = net.api.pins() {
-            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| c.set_pins(p)));
+            let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| c.set_pins(p)));
         }
     }
 
     /// «Исполнители»: топ месяца из коллекции и понравившиеся — отдельным запросом.
     pub(in crate::gui) fn create_playlist(self: &Rc<Self>, title: String) {
         let Some(net) = self.st.borrow().net.clone() else { return };
+        let generation = crate::gui::session();
         std::thread::spawn(move || match net.api.create_playlist(&net.uid, &title) {
             Ok(pl) => {
                 net.refresh("playlists");
                 net.refresh("collection");
                 let key = target::playlist(&pl.uid, &pl.kind);
                 let _ = slint::invoke_from_event_loop(move || {
-                    with_ctx(|c| {
+                    crate::gui::with_session(generation, |c| {
                         c.st.borrow_mut().list.rename_key = Some(key.clone());
                         c.navigate(Page::List, Some(key), true);
                     })
@@ -121,10 +127,11 @@ impl Ctx {
         self.show_my_top();
         let Some(net) = self.st.borrow().net.clone() else { return };
         let uid = self.st.borrow().uid.clone();
+        let generation = crate::gui::session();
         std::thread::spawn(move || match net.api.liked_artists(&uid) {
             Ok(list) => {
                 let _ = slint::invoke_from_event_loop(move || {
-                    with_ctx(|c| {
+                    crate::gui::with_session(generation, |c| {
                         if c.ui().global::<App>().get_page() != Page::Artists {
                             return;
                         }
@@ -235,8 +242,9 @@ impl Ctx {
         if let Some(uri) = c.stash.as_ref().and_then(|b| b.cover.as_deref()) {
             let size = self.size_for(58.0);
             let w = self.ui.clone();
+            let generation = crate::gui::session();
             self.images.get(&yamusic_core::api::pic(uri, size), size, move |img| {
-                if let Some(ui) = w.upgrade() {
+                if let Some(ui) = w.upgrade().filter(|_| crate::gui::session() == generation) {
                     ui.global::<App>().set_stash_cover(img.clone());
                 }
             });
@@ -271,8 +279,9 @@ impl Ctx {
         if let Some(uri) = &c.likes_cover {
             let size = self.size_for(58.0);
             let w = self.ui.clone();
+            let generation = crate::gui::session();
             self.images.get(&yamusic_core::api::pic(uri, size), size, move |img| {
-                if let Some(ui) = w.upgrade() {
+                if let Some(ui) = w.upgrade().filter(|_| crate::gui::session() == generation) {
                     ui.global::<App>().set_likes_cover(img.clone());
                 }
             });
@@ -506,7 +515,7 @@ pub(super) fn bind(app: &App) {
             let Data::Collection(col) = &*data else { return };
             let Some(r) = col.vibe_rooms.get(i as usize) else { return };
             if c.ui().global::<App>().get_vibe_room_current() == i {
-                c.player.send(Cmd::PlayPause);
+                c.playback_command(Cmd::PlayPause);
                 return;
             }
             c.player.send(Cmd::Wave(Source::Seed { station: r.station(), header: "Моя волна на двоих".into(), title: r.name.clone() }));
@@ -516,12 +525,13 @@ pub(super) fn bind(app: &App) {
     app.on_create_vibe_room(|| {
         with_ctx(|c| {
             let Some(net) = c.st.borrow().net.clone() else { return };
+            let generation = crate::gui::session();
             std::thread::spawn(move || match net.api.create_vibe_room() {
                 Ok(id) => {
-                    let _ = slint::invoke_from_event_loop(move || {
+                    let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| {
                         sys::copy_text(&format!("https://music.yandex.ru/multivibe/{id}"));
-                        with_ctx(|c| c.toast("Ссылка на Мою волну на двоих скопирована"));
-                    });
+                        c.toast("Ссылка на Мою волну на двоих скопирована");
+                    }));
                 }
                 Err(e) => net.say(format!("Не удалось создать ссылку: {e}")),
             });

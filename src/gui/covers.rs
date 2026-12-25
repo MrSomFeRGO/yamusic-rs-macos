@@ -57,6 +57,10 @@ impl Images {
         images
     }
 
+    pub fn pending(&self, url: &str, px: u32) -> bool {
+        self.inner.borrow().waiting.contains_key(&format!("{url}#{px}"))
+    }
+
     /// Картинка, если она уже в кэше.
     pub fn cached(&self, url: &str, px: u32) -> Option<Image> {
         let mut inner = self.inner.borrow_mut();
@@ -202,6 +206,25 @@ const RECENT: usize = 160;
 pub(super) struct Recent(VecDeque<usize>);
 
 impl Recent {
+    pub fn contains(&self, row: usize) -> bool {
+        self.0.contains(&row)
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        self.0.retain(|&i| keep(i));
+    }
+
+    pub fn shift(&mut self, at: usize, added: bool) {
+        if !added {
+            self.0.retain(|&i| i != at);
+        }
+        for i in &mut self.0 {
+            if *i >= at {
+                *i = if added { *i + 1 } else { *i - 1 };
+            }
+        }
+    }
+
     /// Отметить показанную строку и назвать ту, у которой обложку пора убрать.
     pub fn touch(&mut self, row: usize) -> Option<usize> {
         self.0.retain(|&r| r != row);
@@ -271,4 +294,18 @@ impl<T: Clone + 'static> Model for CoverModel<T> {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recent_tracks_insertions_removals_and_eviction() {
+    let mut recent = Recent::default();
+    for i in 0..=RECENT { let _ = recent.touch(i); }
+    assert!(!recent.contains(0));
+    recent.shift(1, true);
+    assert!(!recent.contains(1));
+    assert!(recent.contains(RECENT + 1));
+    recent.shift(2, false);
+    assert!(!recent.contains(1));
+    assert!(recent.contains(RECENT));
 }

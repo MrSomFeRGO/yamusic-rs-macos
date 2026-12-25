@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use yamusic_core::api::{target, Named, Playlist, Track};
@@ -12,6 +13,7 @@ use yamusic_core::player::{Cmd, ListKind, Repeat, Source};
 
 use crate::platform::sys;
 
+use super::state::Visibility;
 use super::{classic, playlist_cards, with_ctx, App, Ctx, Icons, MenuEntry, Page};
 
 /// Исполнители трека для меню: за составным идут его части, как в ArtistItem оригинала.
@@ -99,7 +101,7 @@ impl Ctx {
         }
         self.st.borrow_mut().menu.track = Some(t);
         self.show_menu(items, x, y, below);
-        self.load_menu_playlists();
+        self.open_menu_playlists();
     }
 
     /// Меню «…» под волной (`VibeContextMenu` оригинала): закреп, повтор, звук и переходы.
@@ -142,7 +144,7 @@ impl Ctx {
         }
         self.st.borrow_mut().menu.track = Some(t);
         self.show_menu(items, x, y, false);
-        self.load_menu_playlists();
+        self.open_menu_playlists();
     }
 
     /// Подменю «Перейти к исполнителям»: имена и круглые аватарки 24 px (ArtistItem оригинала).
@@ -244,6 +246,7 @@ impl Ctx {
         }
         if likes || app.get_list_own() {
             let private = if likes { self.st.borrow().likes_private } else { l.playlist.as_ref().is_some_and(|p| p.private) };
+            let private = self.list_target().and_then(|key| self.st.borrow().collection.visibility.get(&key).map(|v| v.desired)).unwrap_or(private);
             items.push(MenuEntry {
                 toggle: true,
                 checked: private,
@@ -253,7 +256,7 @@ impl Ctx {
         // Без трека menu_playlist добавит весь открытый список.
         self.st.borrow_mut().menu.track = None;
         self.show_menu(items, x, y, true);
-        self.load_menu_playlists();
+        self.open_menu_playlists();
     }
 
     /// Ссылка на открытый список или код для вставки на сайт.
@@ -294,7 +297,7 @@ impl Ctx {
     pub(super) fn open_artist_menu(self: &Rc<Self>, x: f32, y: f32) {
         let ui = self.ui();
         let icons = ui.global::<Icons>();
-        let disliked = self.current_artist().is_some_and(|(id, _)| self.st.borrow().artist.disliked.as_ref().is_some_and(|d| d.contains(&id)));
+        let disliked = self.current_artist().is_some_and(|(id, _)| self.artist_disliked(&id));
         let items = vec![
             self.menu_entry("artist-vibe", "Моя волна по исполнителю", icons.get_m_vibe(), false),
             if disliked {
@@ -368,40 +371,68 @@ impl Ctx {
         app.set_menu_open(true);
     }
 
-    pub(super) fn load_menu_playlists(self: &Rc<Self>) {
-        let Some(net) = self.st.borrow().net.clone() else { return };
-        let uid = self.st.borrow().uid.clone();
-        if let Some(Ok(data)) = net.get("playlists") {
-            if let Data::Playlists(pls) = &*data {
-                let own: Vec<Playlist> = pls.iter().filter(|p| p.uid == uid).cloned().collect();
-                let names: Vec<SharedString> = own.iter().map(|p| SharedString::from(p.title.as_str())).collect();
-                let ui = self.ui();
-                let app = ui.global::<App>();
-                app.set_menu_playlist_has(ModelRc::from(Rc::new(VecModel::from(vec![false; own.len()]))));
-                app.set_menu_playlists(ModelRc::from(Rc::new(VecModel::from(names))));
-                let kinds: Vec<String> = own.iter().map(|p| p.kind.clone()).collect();
-                self.st.borrow_mut().menu.playlists = own;
-                if let Some(t) = self.st.borrow().menu.track.clone() {
-                    Self::mark_menu_playlists(net, uid, kinds, t.id);
-                }
-            }
+    fn open_menu_playlists(self: &Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.menu.playlist_data = None;
+            st.menu.playlists.clear();
         }
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        app.set_menu_playlists(ModelRc::default());
+        app.set_menu_playlist_has(ModelRc::default());
+        self.load_menu_playlists();
     }
 
-    /// Галочки у плейлистов, где трек уже есть.
-    fn mark_menu_playlists(net: Net, uid: String, kinds: Vec<String>, track_id: String) {
+    pub(super) fn load_menu_playlists(self: &Rc<Self>) {
+        let Some(net) = self.st.borrow().net.clone() else { return };
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        if !app.get_menu_items().iter().any(|m| m.submenu && matches!(m.id.as_str(), "playlist" | "list-playlist")) {
+            return;
+        }
+        let Some(Ok(data)) = net.get("playlists") else { return };
+        let Data::Playlists(pls) = &*data else { return };
+        if self.st.borrow().menu.playlist_data.as_ref().is_some_and(|old| Arc::ptr_eq(old, &data)) {
+            return;
+        }
+        let own: Vec<Playlist> = pls.iter().filter(|p| p.uid == net.uid).cloned().collect();
+        let names: Vec<SharedString> = own.iter().map(|p| SharedString::from(p.title.as_str())).collect();
+        let kinds: Vec<String> = own.iter().map(|p| p.kind.clone()).collect();
+        let request = Arc::new(());
+        let track = {
+            let mut st = self.st.borrow_mut();
+            st.menu.playlist_request = request.clone();
+            st.menu.playlist_data = Some(data);
+            st.menu.playlists = own;
+            st.menu.track.as_ref().map(|t| t.id.clone())
+        };
+        // До ответа отсутствие галочки ещё не означает, что трек можно добавить.
+        app.set_menu_playlist_has(if track.is_some() {
+            ModelRc::default()
+        } else {
+            ModelRc::from(Rc::new(VecModel::from(vec![false; kinds.len()])))
+        });
+        app.set_menu_playlists(ModelRc::from(Rc::new(VecModel::from(names))));
+        let Some(track_id) = track.filter(|_| !kinds.is_empty()) else { return };
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
-            let has = match net.api.playlists_with_track(&uid, &kinds, &track_id) {
+            let has = match net.api.playlists_with_track(&net.uid, &kinds, &track_id) {
                 Ok(has) => has,
-                Err(e) => return log(format!("плейлисты с треком {track_id}: {e}")),
+                Err(e) => {
+                    log(format!("плейлисты с треком {track_id}: {e}"));
+                    return net.say(crate::i18n::tr("При выполнении действия произошла ошибка"));
+                }
             };
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| {
+                crate::gui::with_session(generation, |c| {
                     let st = c.st.borrow();
-                    if st.menu.track.as_ref().is_none_or(|t| t.id != track_id) {
+                    if st.menu.track.as_ref().is_none_or(|t| t.id != track_id)
+                        || !Arc::ptr_eq(&st.menu.playlist_request, &request) {
                         return;
                     }
                     let marks: Vec<bool> = st.menu.playlists.iter().map(|p| has.contains(&p.kind)).collect();
+                    drop(st);
                     c.ui().global::<App>().set_menu_playlist_has(ModelRc::from(Rc::new(VecModel::from(marks))));
                 });
             });
@@ -455,7 +486,7 @@ impl Ctx {
                     self.player.send(Cmd::Wave(Source::Seed { station: target::artist(&aid), header: "Моя волна по исполнителю".into(), title: name }));
                     self.start();
                 }
-                "dislike" => self.toggle_artist_dislike(aid, name),
+                "dislike" => self.artist_reaction(aid, name, true),
                 "share" => {
                     sys::copy_text(&format!("https://music.yandex.ru/artist/{aid}"));
                     self.toast("Ссылка скопирована");
@@ -615,8 +646,11 @@ impl Ctx {
             (st.menu.track.clone(), st.menu.playlists.get(i).cloned(), st.net.clone())
         };
         let (Some(pl), Some(net)) = (pl, net) else { return };
+        if pl.uid != net.uid {
+            return;
+        }
         if let Some(t) = t {
-            let has = self.ui().global::<App>().get_menu_playlist_has().row_data(i).unwrap_or(false);
+            let Some(has) = self.ui().global::<App>().get_menu_playlist_has().row_data(i) else { return };
             if !has {
                 let title = t.title.clone();
                 net.add_to_playlist(&pl, vec![t], title);
@@ -657,38 +691,63 @@ impl Ctx {
         if uid.is_empty() {
             return;
         }
-        let ui = self.ui();
-        let items = ui.global::<App>().get_menu_items();
-        let row = (0..items.row_count()).find(|&i| items.row_data(i).is_some_and(|m| m.id == "list-private"));
-        let next = !row
-            .and_then(|i| items.row_data(i))
-            .map(|m| m.checked)
-            .unwrap_or_else(|| if likes { self.st.borrow().likes_private } else { l.playlist.as_ref().is_some_and(|p| p.private) });
-        if likes {
-            self.st.borrow_mut().likes_private = next;
-        }
-        Self::set_menu_checked(&ui, "list-private", next);
-        std::thread::spawn(move || {
-            match net.api.set_playlist_visibility(&uid, &kind, next) {
-                Ok(()) if !likes => Self::refresh_playlist(&net, &uid, &kind),
-                Ok(()) => {}
-                Err(e) => {
-                    log(format!("приватность плейлиста {uid}:{kind}: {e}"));
-                    net.say(crate::i18n::tr("Не удалось изменить настройки приватности"));
-                    let _ = slint::invoke_from_event_loop(move || {
-                        with_ctx(|c| {
-                            if likes {
-                                c.st.borrow_mut().likes_private = !next;
-                            }
-                            Self::set_menu_checked(&c.ui(), "list-private", !next);
-                        })
-                    });
-                }
+        let key = target::playlist(&uid, &kind);
+        let (next, send) = {
+            let mut st = self.st.borrow_mut();
+            if let Some(changes) = &mut st.profile_changes {
+                changes.privacy |= likes;
             }
+            let private = if likes { st.likes_private } else { l.playlist.as_ref().is_some_and(|p| p.private) };
+            let value = st.collection.visibility.entry(key).or_insert(Visibility { confirmed: private, desired: private, saving: false, stale: Default::default() });
+            let send = value.toggle();
+            (value.desired, send)
+        };
+        Self::set_menu_checked(&self.ui(), "list-private", next);
+        if send {
+            Self::save_visibility(net, kind, next);
+        }
+    }
+
+    fn save_visibility(net: Net, kind: String, sent: bool) {
+        let generation = crate::gui::session();
+        std::thread::spawn(move || {
+            let result = net.api.set_playlist_visibility(&net.uid, &kind, sent);
+            let key = target::playlist(&net.uid, &kind);
+            // Тайм-аут записи не гарантирует, что сервер её не применил.
+            let observed = if kind == "3" && result.is_err() {
+                net.api.account_settings().ok().and_then(|v| v.get("userMusicVisibility")?.as_str().map(|s| s == "private"))
+            } else {
+                None
+            };
+            let _ = slint::invoke_from_event_loop(move || crate::gui::with_session(generation, |c| {
+                let mut st = c.st.borrow_mut();
+                let Some(value) = st.collection.visibility.get_mut(&key) else { return };
+                if value.finish(sent, result.is_ok()) {
+                    return Self::save_visibility(net, kind, value.desired);
+                }
+                let private = observed.unwrap_or(value.confirmed);
+                if kind == "3" {
+                    st.likes_private = private;
+                    st.collection.visibility.remove(&key);
+                } else {
+                    if let Some(Ok(data)) = net.get(&key) {
+                        value.stale = Arc::downgrade(&data);
+                    }
+                    Self::refresh_playlist(&net, &net.uid, &kind);
+                }
+                drop(st);
+                if let Err(e) = result {
+                    log(format!("приватность {key}: {e}"));
+                    net.say(crate::i18n::tr("Не удалось изменить настройки приватности"));
+                }
+                if c.ui().global::<App>().get_page() == Page::List && c.list_target().as_ref() == Some(&key) {
+                    Self::set_menu_checked(&c.ui(), "list-private", private);
+                }
+            }));
         });
     }
 
-    fn set_menu_checked(ui: &super::AppWindow, id: &str, checked: bool) {
+    pub(super) fn set_menu_checked(ui: &super::AppWindow, id: &str, checked: bool) {
         let items = ui.global::<App>().get_menu_items();
         if let Some(i) = (0..items.row_count()).find(|&i| items.row_data(i).is_some_and(|m| m.id == id)) {
             if let Some(mut m) = items.row_data(i) {
@@ -710,6 +769,7 @@ impl Ctx {
             },
         };
         let title = crate::i18n::tr("Новый плейлист");
+        let generation = crate::gui::session();
         std::thread::spawn(move || {
             let res = net.api.create_playlist(&net.uid, &title).and_then(|pl| net.api.add_to_playlist(&net.uid, &pl.kind, &tracks).map(|()| pl));
             match res {
@@ -718,7 +778,7 @@ impl Ctx {
                     net.refresh("collection");
                     let key = target::playlist(&pl.uid, &pl.kind);
                     let _ = slint::invoke_from_event_loop(move || {
-                        with_ctx(|c| {
+                        crate::gui::with_session(generation, |c| {
                             c.ui().global::<App>().set_fullscreen(false);
                             c.st.borrow_mut().list.rename_key = Some(key.clone());
                             c.navigate(Page::List, Some(key), true);

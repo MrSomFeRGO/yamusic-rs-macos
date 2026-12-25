@@ -40,6 +40,18 @@ impl Ctx {
             st.nav.forward.clear();
         }
         if moved {
+            self.dismiss_dialogs();
+            // Динамические сетки нужны, пока на них можно вернуться из истории.
+            let mut st = self.st.borrow_mut();
+            let state = &mut *st;
+            let nav = &state.nav;
+            let keep = |k: &str| {
+                (page == Page::Grid && key.as_deref() == Some(k)) || nav.history.iter().chain(&nav.forward)
+                    .any(|((p, id), _)| *p == Page::Grid && id.as_deref() == Some(k))
+            };
+            state.browse.grid_titles.retain(|k, _| keep(k));
+            state.browse.cards.retain(|k, _| !k.starts_with("landing-") || keep(k));
+            drop(st);
             app.set_track_card_open(false);
             app.set_track_about_open(false);
             app.set_eq_open(false);
@@ -254,6 +266,7 @@ impl Ctx {
         let ui = self.ui();
         let classic = ui.global::<Classic>();
         if ui.global::<App>().get_classic() && classic.get_page_open() {
+            self.dismiss_dialogs();
             classic.invoke_close_pages();
             return;
         }
@@ -282,6 +295,7 @@ impl Ctx {
         match page {
             Page::List => {
                 st.list.shown = None;
+                st.list.saved = None;
                 st.list.view.clear();
                 drop(st);
                 self.tracks.set_vec(Vec::new());
