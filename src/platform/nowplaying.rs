@@ -6,7 +6,7 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker};
 use objc2_app_kit::{NSEventTrackingRunLoopMode, NSImage};
 use objc2_foundation::{
-    NSData, NSMutableDictionary, NSNumber, NSObject, NSObjectNSThreadPerformAdditions, NSRunLoop,
+    NSArray, NSData, NSMutableDictionary, NSNumber, NSObject, NSObjectNSThreadPerformAdditions, NSRunLoop,
     NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 use objc2_media_player::*;
@@ -17,9 +17,9 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use yamusic_core::api::Track;
 use yamusic_core::config::log;
-use yamusic_core::player::{Cmd, Player, Repeat};
+use yamusic_core::player::{Player, Repeat};
 
-use super::{menubar, sys, MediaEvent};
+use super::{audio_route, main_menu, menubar, sys, MediaEvent};
 
 type Callback = Arc<dyn Fn(MediaEvent) + Send + Sync>;
 
@@ -52,6 +52,7 @@ define_class!(
 
 struct Session {
     player: Player,
+    on_event: Callback,
     timer: Retained<NSTimer>,
     commands: Vec<(Retained<MPRemoteCommand>, Retained<AnyObject>)>,
 }
@@ -61,13 +62,8 @@ thread_local! {
     static UPDATE: RefCell<Update> = RefCell::new(Update::default());
 }
 
-// При загрузке playing ещё false, даже если трек должен заиграть сразу.
-fn loading_command(event: MediaEvent, paused: bool) -> Option<Cmd> {
-    match event {
-        MediaEvent::Play if paused => Some(Cmd::Resume),
-        MediaEvent::Pause if !paused => Some(Cmd::PlayPause),
-        _ => None,
-    }
+fn can_skip(track: Option<&Track>) -> bool {
+    track.is_some_and(|t| t.is_episode() || t.is_chapter())
 }
 
 pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Sync + 'static) {
@@ -84,7 +80,13 @@ pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Syn
     };
     let commands = unsafe {
         let center = MPRemoteCommandCenter::sharedCommandCenter();
+        let backward = center.skipBackwardCommand();
+        let forward = center.skipForwardCommand();
+        backward.setPreferredIntervals(&NSArray::from_retained_slice(&[NSNumber::new_f64(15.0)]));
+        forward.setPreferredIntervals(&NSArray::from_retained_slice(&[NSNumber::new_f64(30.0)]));
         [
+            (backward.into_super(), Some(MediaEvent::SeekBy(-15.0))),
+            (forward.into_super(), Some(MediaEvent::SeekBy(30.0))),
             (center.playCommand(), Some(MediaEvent::Play)),
             (center.pauseCommand(), Some(MediaEvent::Pause)),
             (center.togglePlayPauseCommand(), Some(MediaEvent::PlayPause)),
@@ -101,16 +103,14 @@ pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Syn
             let player = player.clone();
             let handler = RcBlock::new(move |arg: NonNull<MPRemoteCommandEvent>| {
                 if let Some(event) = event {
-                    if matches!(event, MediaEvent::Play | MediaEvent::Pause) {
-                        let state = player.state();
-                        if state.loading {
-                            if let Some(cmd) = loading_command(event, state.paused) {
-                                player.send(cmd);
+                    match event {
+                        MediaEvent::SeekBy(delta) => {
+                            if player.seek_by(delta).is_none() {
+                                return MPRemoteCommandHandlerStatus::CommandFailed;
                             }
-                            return MPRemoteCommandHandlerStatus::Success;
                         }
+                        _ => on_event(event),
                     }
-                    on_event(event);
                 } else if let Some(event) = arg.as_ref().downcast_ref::<MPChangePlaybackPositionCommandEvent>() {
                     // Связываем перемотку с текущим треком до перехода в главный поток.
                     player.seek(event.positionTime() as f32);
@@ -125,7 +125,7 @@ pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Syn
                 MPRemoteCommandHandlerStatus::Success
             });
             let token = command.addTargetWithHandler(&handler);
-            command.setEnabled(true);
+            command.setEnabled(!matches!(event, Some(MediaEvent::SeekBy(_))));
             (command, token)
         })
         .collect()
@@ -149,7 +149,15 @@ pub(super) fn install(player: Player, on_event: impl Fn(MediaEvent) + Send + Syn
         run_loop.addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
         timer
     };
-    SESSION.with(|session| *session.borrow_mut() = Some(Session { player, timer, commands }));
+    SESSION.with(|session| *session.borrow_mut() = Some(Session { player, on_event, timer, commands }));
+}
+
+// Меню и CoreAudio используют ту же очередь, что и MPRemoteCommandCenter.
+pub(super) fn dispatch(event: MediaEvent) {
+    let callback = SESSION.with_borrow(|session| session.as_ref().map(|s| s.on_event.clone()));
+    if let Some(callback) = callback {
+        callback(event);
+    }
 }
 
 pub(super) fn dock_state() -> (Option<(String, bool)>, bool) {
@@ -161,7 +169,7 @@ pub(super) fn dock_state() -> (Option<(String, bool)>, bool) {
             let liked = session.player.is_liked(&t.id);
             (t.id, liked)
         });
-        let playing = track.is_some() && state.playing;
+        let playing = track.is_some() && !state.paused;
         (track, playing)
     })
 }
@@ -191,6 +199,7 @@ pub(super) fn remove() {
 struct Update {
     track: Option<Track>,
     playing: bool,
+    paused: bool,
     liked: bool,
     modes: Option<(Repeat, bool)>,
     duration: f32,
@@ -208,6 +217,19 @@ impl Update {
     fn tick(&mut self, player: &Player) {
         let s = player.state();
         let track = s.track.as_ref();
+        audio_route::check();
+        main_menu::tick(&s);
+        menubar::update_volume(s.volume);
+        let skip = can_skip(track);
+        if skip != can_skip(self.track.as_ref()) {
+            unsafe {
+                let center = MPRemoteCommandCenter::sharedCommandCenter();
+                center.nextTrackCommand().setEnabled(!skip);
+                center.previousTrackCommand().setEnabled(!skip);
+                center.skipBackwardCommand().setEnabled(skip);
+                center.skipForwardCommand().setEnabled(skip);
+            }
+        }
         let playing = track.is_some() && s.playing;
         let liked = track.is_some_and(|t| player.is_liked(&t.id));
         let duration = if s.duration > 0.0 {
@@ -267,13 +289,13 @@ impl Update {
             );
             self.published = Some((now, s.position));
         }
-        if !same_track || state_changed || cover_changed || self.liked != liked {
+        if !same_track || state_changed || self.paused != s.paused || cover_changed || self.liked != liked {
             let title = track.map(title);
             menubar::update(
                 track.map(|t| t.id.as_str()),
                 title.as_deref(),
                 track.map_or("", |t| t.artists.as_str()),
-                playing,
+                track.is_some() && !s.paused,
                 liked,
                 self.cover.as_ref().map(|cover| &*cover.image),
             );
@@ -304,6 +326,7 @@ impl Update {
         }
         self.track = s.track;
         self.playing = playing;
+        self.paused = s.paused;
         self.liked = liked;
         self.duration = duration;
         self.sampled = Some((now, s.position));
@@ -473,11 +496,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn play_and_pause_during_loading_use_pause_intent() {
-        assert!(loading_command(MediaEvent::Play, false).is_none());
-        assert!(loading_command(MediaEvent::Pause, true).is_none());
-        assert!(matches!(loading_command(MediaEvent::Play, true), Some(Cmd::Resume)));
-        assert!(matches!(loading_command(MediaEvent::Pause, false), Some(Cmd::PlayPause)));
+    fn skip_is_only_for_episodes_and_chapters() {
+        assert!(!can_skip(None));
+        for kind in ["music", "fairy-tale", "podcast-episode", "audiobook"] {
+            let track = yamusic_core::api::parse_track(&serde_json::json!({"id": 1, "title": "A", "type": kind})).unwrap();
+            assert_eq!(can_skip(Some(&track)), matches!(kind, "podcast-episode" | "audiobook"));
+        }
     }
 
     #[test]

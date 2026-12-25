@@ -325,6 +325,7 @@ fn finish_reveal(weak: slint::Weak<AppWindow>, first: bool, tries: u32) {
                 });
             });
             ui.global::<App>().set_native_fullscreen(fullscreen);
+            mac::sync_window(&ui);
         }
         keep_on_screen(ui.window());
     }
@@ -767,16 +768,17 @@ fn install_media(ui: &AppWindow, player: &Player) {
 
     let handle = |ui: &AppWindow, p: &Player, event| {
         let app = ui.global::<App>();
-        let s = p.state();
         match event {
             MediaEvent::PlayPause => app.invoke_play_pause(),
-            MediaEvent::Play if !s.playing => app.invoke_play_pause(),
-            MediaEvent::Pause if s.playing => app.invoke_play_pause(),
+            #[cfg(not(target_os = "macos"))]
+            MediaEvent::Play if !p.state().playing => app.invoke_play_pause(),
+            #[cfg(not(target_os = "macos"))]
+            MediaEvent::Pause if p.state().playing => app.invoke_play_pause(),
             MediaEvent::Play | MediaEvent::Pause => {}
             MediaEvent::Next => app.invoke_next(),
             MediaEvent::Prev => app.invoke_prev(),
             MediaEvent::Seek(sec) => p.send(Cmd::Seek(sec)),
-            MediaEvent::SeekBy(sec) => p.send(Cmd::Seek((s.position + sec).max(0.0))),
+            MediaEvent::SeekBy(sec) => p.send(Cmd::Seek((p.state().position + sec).max(0.0))),
             MediaEvent::Volume(v) => app.invoke_set_volume(v),
             MediaEvent::Repeat(repeat) => p.send(Cmd::Repeat(repeat)),
             MediaEvent::Shuffle(on) => p.send(Cmd::Shuffle(on)),
@@ -788,7 +790,14 @@ fn install_media(ui: &AppWindow, player: &Player) {
     };
     let weak = ui.as_weak();
     let p = player.clone();
+    #[cfg(target_os = "macos")]
+    let transport = mac::transport_queue();
     let on_event = move |event| {
+        #[cfg(target_os = "macos")]
+        if mac::is_transport(event) {
+            transport(event);
+            return;
+        }
         let p = p.clone();
         let _ = weak.upgrade_in_event_loop(move |ui| handle(&ui, &p, event));
     };
@@ -801,6 +810,7 @@ fn install_media(ui: &AppWindow, player: &Player) {
             // Отслеживание NSMenu задерживает события Slint до закрытия меню.
             match event {
                 MediaEvent::Raise | MediaEvent::Quit => on_event(event),
+                event if mac::is_transport(event) => on_event(event),
                 MediaEvent::Seek(seconds) => {
                     player.seek(seconds);
                 }
@@ -1009,6 +1019,8 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
             }
         }
         after_window_mode_change(&ui);
+        #[cfg(target_os = "macos")]
+        mac::sync_window(&ui);
     });
     let weak = ui.as_weak();
     app.on_resize_window(move |dir| {
@@ -1081,7 +1093,10 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
                 }
             }),
             quit,
+            mac::open_link,
         );
+        // В applicationDidFinishLaunching winit устанавливает своё стандартное меню.
+        let _ = slint::invoke_from_event_loop(mac::install);
     }
     #[cfg(unix)]
     {
@@ -1121,6 +1136,8 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
             }
             WindowEvent::ModifiersChanged(m) => {
                 keys::set_modifiers(m.state());
+                #[cfg(target_os = "macos")]
+                mac::MODIFIERS.set(m.state());
                 EventResult::Propagate
             }
             // Щелчок колёсика мыши: страница едет анимацией, как в официальном приложении. Шаг —
@@ -1194,6 +1211,8 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
     let tick = Timer::default();
     tick.start(TimerMode::Repeated, Duration::from_millis(250), || {
         with_ctx(|c| c.sync_player());
+        #[cfg(target_os = "macos")]
+        mac::open_pending_link();
         #[cfg(target_os = "linux")]
         platform::tray::refresh();
     });
@@ -1259,4 +1278,299 @@ pub(super) fn bind_window(ui: &AppWindow, places: &Rc<Places>, player: &Player) 
     #[cfg(not(any(windows, target_os = "macos")))]
     let timers = vec![tick, lyric_tick];
     timers
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use crate::gui::{session, Classic, Page};
+    use platform::main_menu::{self, Action, WindowState};
+    use platform::MediaEvent;
+    use std::sync::mpsc;
+    use slint::platform::{Key, WindowEvent};
+    use winit::keyboard::ModifiersState;
+    use winit::window::WindowLevel;
+
+    thread_local! {
+        pub(super) static MODIFIERS: Cell<ModifiersState> = const { Cell::new(ModifiersState::empty()) };
+        static PENDING_LINK: RefCell<Option<String>> = const { RefCell::new(None) };
+        static TRANSPORT: RefCell<Option<mpsc::Receiver<MediaEvent>>> = const { RefCell::new(None) };
+        // По умолчанию Slint поднимает только мини-плеер.
+        static ON_TOP: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn is_transport(event: MediaEvent) -> bool {
+        matches!(event, MediaEvent::Play | MediaEvent::Pause | MediaEvent::PlayPause | MediaEvent::Prev | MediaEvent::Next)
+    }
+
+    pub(super) fn transport_queue() -> impl Fn(MediaEvent) + Clone + Send + Sync + 'static {
+        let (tx, rx) = mpsc::channel();
+        TRANSPORT.set(Some(rx));
+        move |event| {
+            if tx.send(event).is_ok() {
+                let _ = slint::invoke_from_event_loop(drain_transport);
+            }
+        }
+    }
+
+    // Во время отслеживания NSMenu ту же очередь разбирает таймер AppKit.
+    fn drain_transport() {
+        while let Some(event) = TRANSPORT.with_borrow(|rx| rx.as_ref()?.try_recv().ok()) {
+            with_ctx(|c| {
+                match event {
+                    MediaEvent::Play if !c.st.borrow().started => c.start(),
+                    MediaEvent::Play => {
+                        c.playback_command(Cmd::Resume);
+                        c.warn_no_plus();
+                    }
+                    MediaEvent::Pause => {
+                        PENDING_LINK.with_borrow_mut(|link| {
+                            link.take_if(|target| target.starts_with("track:"));
+                        });
+                        // playback_command вызывает new_play_request даже во время загрузки.
+                        c.playback_command(Cmd::Pause);
+                    }
+                    MediaEvent::PlayPause => c.ui().global::<App>().invoke_play_pause(),
+                    MediaEvent::Next => c.playback_command(Cmd::Next),
+                    MediaEvent::Prev => c.playback_command(Cmd::Prev),
+                    _ => unreachable!(),
+                }
+            });
+        }
+    }
+
+    pub(super) fn install() {
+        with_ctx(|c| {
+            main_menu::install(
+                c.player.clone(),
+                dispatch,
+                drain_transport,
+                || CTX.with_borrow(|ctx| ctx.as_ref().map_or(0, |c| c.play_request.get())),
+                state,
+                || CTX.with_borrow(|ctx| ctx.as_ref()?.st.borrow().cfg.token.clone()),
+                session,
+            )
+        });
+    }
+
+    fn state() -> WindowState {
+        let mut state = WindowState::default();
+        with_ctx(|c| {
+            let ui = c.ui();
+            let app = ui.global::<App>();
+            let key_window = sys::is_key_window(ui.window());
+            state = WindowState {
+                mini: app.get_mini(),
+                top: ON_TOP.get().unwrap_or(app.get_mini()),
+                back: app.get_can_back() || (app.get_classic() && ui.global::<Classic>().get_page_open()),
+                forward: app.get_can_forward(),
+                fullscreen: app.get_native_fullscreen(),
+                editing: app.get_text_focused() && key_window,
+                key_window,
+                crossfade: c.st.borrow().cfg.crossfade(),
+            };
+        });
+        state
+    }
+
+    pub(super) fn sync_window(ui: &AppWindow) {
+        sys::set_mini_all_spaces(ui.window(), ui.global::<App>().get_mini() && sys::mini_all_spaces());
+        if ON_TOP.get().is_some() {
+            // Сначала Slint применяет always-on-top из разметки при смене режима.
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(50), move || {
+                if let Some(ui) = weak.upgrade() {
+                    let level = if ON_TOP.get() == Some(true) { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
+                    ui.window().with_winit_window(|w| w.set_window_level(level));
+                }
+            });
+        }
+    }
+
+    fn show_main(ui: &AppWindow) {
+        let app = ui.global::<App>();
+        reveal(ui);
+        if app.get_mini() {
+            app.invoke_toggle_mini();
+        }
+        app.set_fullscreen(false);
+    }
+
+    fn dispatch(action: Action) {
+        with_ctx(|c| {
+            let ui = c.ui();
+            let app = ui.global::<App>();
+            let classic = ui.global::<Classic>();
+            match action {
+                Action::Close => app.invoke_close(),
+                Action::Minimize => app.invoke_minimize(),
+                // Транспорт и таймер обрабатываются непосредственно в main_menu.
+                Action::Play | Action::Next | Action::Prev => {}
+                Action::Like => app.invoke_like(),
+                Action::Shuffle => {
+                    if c.player.state().source.station().is_none() {
+                        app.invoke_toggle_shuffle();
+                    }
+                }
+                Action::Clipboard => open_link(sys::clipboard_text().unwrap_or_default()),
+                Action::Settings | Action::Search => {
+                    show_main(&ui);
+                    if app.get_logged_out() || app.get_changelog_open() {
+                        return;
+                    }
+                    classic.invoke_close_pages();
+                    if action == Action::Settings {
+                        app.invoke_search_dismiss();
+                        app.set_blur_tick(app.get_blur_tick() + 1);
+                        c.navigate(Page::Settings, None, true);
+                    } else {
+                        if !app.get_classic() && app.get_page() != Page::Search {
+                            c.navigate(Page::Search, None, true);
+                        }
+                        app.set_search_focus(true);
+                    }
+                }
+                Action::Edit(letter, shift) => {
+                    let window = ui.window();
+                    let text = slint::SharedString::from(letter.to_string());
+                    // При выборе мышью модификаторы добавляем только на время команды.
+                    let control = !MODIFIERS.get().super_key();
+                    let shift = shift && !MODIFIERS.get().shift_key();
+                    if control {
+                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+                    }
+                    if shift {
+                        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Shift.into() });
+                    }
+                    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                    window.dispatch_event(WindowEvent::KeyReleased { text });
+                    if shift {
+                        window.dispatch_event(WindowEvent::KeyReleased { text: Key::Shift.into() });
+                    }
+                    if control {
+                        window.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+                    }
+                }
+                Action::Show => show_main(&ui),
+                Action::Back => {
+                    show_main(&ui);
+                    c.go_back();
+                }
+                Action::Forward => {
+                    show_main(&ui);
+                    c.go_forward();
+                }
+                Action::Queue => {
+                    show_main(&ui);
+                    if app.get_classic() {
+                        classic.invoke_close_pages();
+                        classic.set_queue_open(true);
+                    } else {
+                        app.invoke_open_fullscreen(1);
+                    }
+                }
+                Action::Mini => {
+                    reveal(&ui);
+                    app.invoke_toggle_mini();
+                }
+                Action::OnTop => {
+                    ON_TOP.set(Some(!ON_TOP.get().unwrap_or(app.get_mini())));
+                    sync_window(&ui);
+                }
+                Action::AllSpaces => {
+                    sys::toggle_mini_all_spaces();
+                    sync_window(&ui);
+                }
+                Action::Repeat(_) | Action::Sleep(_) | Action::EndOfTrack => {}
+            }
+        });
+    }
+
+    fn link_target(link: &str) -> Option<String> {
+        let link = link.trim();
+        let path = if let Some(path) = link.strip_prefix("yandexmusic://") {
+            let path = path.strip_prefix('/').unwrap_or(path);
+            path.strip_prefix("music.yandex.ru/").unwrap_or(path)
+        } else {
+            link.strip_prefix("https://music.yandex.ru/")?
+        };
+        if path.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return None;
+        }
+        let path = path.split('#').next()?;
+        let (route, query) = path.split_once('?').unwrap_or((path, ""));
+        let route = route.strip_suffix('/').unwrap_or(route);
+        let number = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+        let slug = |id: &str| {
+            !matches!(id, "" | "." | "..")
+                && id.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        };
+        // web_target допускает префиксы и отбрасывает хвост пути. Здесь нужен весь маршрут.
+        let parts: Vec<_> = route.split('/').collect();
+        match parts.as_slice() {
+            ["track", id] if number(id) => Some(format!("track:{id}")),
+            ["album", album, "track", id] if number(album) && number(id) => Some(format!("track:{id}:{album}")),
+            [kind @ ("artist" | "album"), id] if number(id) => Some(format!("{kind}:{id}")),
+            [kind @ ("artist" | "album")] => {
+                let key = format!("{kind}Id=");
+                let mut ids = query.split('&').filter_map(|p| p.strip_prefix(key.as_str()));
+                let id = ids.next()?;
+                (number(id) && ids.next().is_none()).then(|| format!("{kind}:{id}"))
+            }
+            ["users", user, "playlists", id] if slug(user) && number(id) => Some(format!("playlist:{user}:{id}")),
+            [kind @ ("post" | "tag" | "landing"), id] if slug(id) => Some(format!("{kind}:{id}")),
+            ["non-music", "category", id, "albums"] if slug(id) => Some(format!("nm-category:{id}")),
+            ["non-music", "bookshelf"] => Some("shelf".into()),
+            ["non-music", "bookshelf", "new-episodes"] => Some("new-episodes".into()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn open_link(link: String) {
+        with_ctx(|c| {
+            let Some(target) = link_target(&link) else {
+                c.toast("Не удалось распознать ссылку Яндекс Музыки");
+                return;
+            };
+            show_main(&c.ui());
+            PENDING_LINK.set(Some(target));
+            open_pending_link();
+        });
+    }
+
+    // При холодном старте URL приходит до создания Net и входа в аккаунт.
+    pub(super) fn open_pending_link() {
+        if PENDING_LINK.with_borrow(Option::is_none) {
+            return;
+        }
+        with_ctx(|c| {
+            if c.st.borrow().net.is_some() {
+                if let Some(target) = PENDING_LINK.take() {
+                    c.ui().global::<Classic>().invoke_close_pages();
+                    c.open_target(&target, "Яндекс Музыка");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn music_links_only_open_internal_targets() {
+        for (link, target) in [
+            ("yandexmusic://track/42", "track:42"),
+            ("yandexmusic://artist?artistId=42", "artist:42"),
+            ("yandexmusic:///artist/5", "artist:5"),
+            ("https://music.yandex.ru/album/3/track/42?utm_source=share", "track:42:3"),
+            ("yandexmusic://music.yandex.ru/users/me/playlists/8", "playlist:me:8"),
+        ] {
+            assert_eq!(link_target(link).as_deref(), Some(target));
+        }
+        for link in
+            ["https://music.yandex.ru.example/track/1", "yandexmusic://webview?url=evil", "yandexmusic://track/",
+             "yandexmusic://album/1/track/no", "yandexmusic://artist/2/extra", "yandexmusic://albumX?albumId=5",
+             "yandexmusic://tag/..", "yandexmusic://users/abc/playlists/5/extra", "yandexmusic://post/abc def",
+             "yandexmusic:////track/1"]
+        {
+            assert!(link_target(link).is_none());
+        }
+    }
 }

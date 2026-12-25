@@ -89,6 +89,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m755 "$BIN" "$APP/Contents/MacOS/yamusic-rs"
 sed -e "s/__VERSION__/$VERSION/g" -e "s/__BUILD_VERSION__/$BUILD_VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+plutil -insert CFBundleURLTypes -json '[{"CFBundleURLName":"io.github.spolzermod.yamusic-rs","CFBundleTypeRole":"Viewer","CFBundleURLSchemes":["yandexmusic"]}]' "$APP/Contents/Info.plist"
 install -m644 LICENSE "$APP/Contents/Resources/LICENSE"
 
 ICONSET="$OUT/AppIcon.iconset"

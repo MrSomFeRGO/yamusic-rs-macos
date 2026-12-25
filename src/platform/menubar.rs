@@ -5,7 +5,8 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSEvent, NSEventMask,
+    NSApplication, NSAutoresizingMaskOptions, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
+    NSControl, NSControlSize, NSEvent, NSEventMask,
     NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
     NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSPopover, NSPopoverBehavior,
     NSPopoverDelegate, NSStatusBar, NSStatusBarButton, NSStatusItem, NSTextAlignment, NSTextField,
@@ -22,9 +23,11 @@ use std::ptr::NonNull;
 use std::time::Instant;
 use yamusic_core::fmt::mmss;
 
-use super::{MediaEvent, nowplaying};
+use super::{main_menu, MediaEvent, nowplaying};
 
 const MENU_WIDTH: f64 = 288.0;
+const HEIGHT: f64 = 220.0;
+const ROW: f64 = 28.0;
 const SEEK_WIDTH: f64 = 180.0;
 const KNOB_RADIUS: f64 = 4.0;
 const TRACK_WIDTH: f64 = SEEK_WIDTH - 2.0 * KNOB_RADIUS;
@@ -99,6 +102,7 @@ define_class!(
             BAR.with(|bar| {
                 if let Some(bar) = bar.borrow_mut().as_mut() {
                     bar.stop_tracking();
+                    bar.collapse();
                 }
             });
         }
@@ -114,6 +118,51 @@ define_class!(
                 unsafe { popover.performClose(None) };
             } else {
                 popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), button, NSRectEdge::MinY);
+            }
+        }
+
+        #[unsafe(method(volumeChanged:))]
+        fn volume_changed(&self, slider: &NSControl) {
+            let volume = slider.doubleValue() as f32 / 100.0;
+            let callback = BAR.with_borrow(|bar| {
+                let bar = bar.as_ref()?;
+                bar.show_volume(slider.doubleValue().round() as i32);
+                Some(bar.on_event.clone())
+            });
+            if let Some(callback) = callback {
+                callback(MediaEvent::Volume(volume));
+            }
+        }
+
+        #[unsafe(method(toggleDevices:))]
+        fn toggle_devices(&self, _: &NSButton) {
+            let expand = BAR.with_borrow_mut(|bar| {
+                let Some(bar) = bar else { return false };
+                if bar.devices.isHidden() {
+                    bar.devices.setHidden(false);
+                    bar.pill.setTitle(ns_string!("Где играет ▴"));
+                    bar.pill.set_hover(true);
+                    true
+                } else {
+                    bar.collapse();
+                    false
+                }
+            });
+            if expand { main_menu::refresh_devices(); }
+        }
+
+        #[unsafe(method(selectDevice:))]
+        fn select_device(&self, sender: &NSButton) {
+            if sender.tag() == -1 {
+                main_menu::refresh_devices();
+                return;
+            }
+            let choice = BAR.with_borrow(|bar| {
+                let row = bar.as_ref()?.device_rows.iter().find(|row| std::ptr::eq(&*row.button, sender))?;
+                Some((row.generation, row.id.clone()))
+            });
+            if let Some((generation, id)) = choice {
+                main_menu::transfer(generation, id);
             }
         }
 
@@ -292,6 +341,13 @@ struct Position {
     playing: bool,
 }
 
+// AppKit может доставить действие старой кнопки уже после перестройки списка.
+struct DeviceRow {
+    button: Retained<NSButton>,
+    generation: isize,
+    id: Option<String>,
+}
+
 struct MenuBar {
     item: Retained<NSStatusItem>,
     target: Retained<MenuTarget>,
@@ -300,6 +356,12 @@ struct MenuBar {
     shown_track: Option<(String, bool)>,
     popover: Retained<NSPopover>,
     actions: [Retained<ActionButton>; 2],
+    slider: Retained<NSControl>,
+    speaker: Retained<NSImageView>,
+    shown_volume: Cell<i32>,
+    pill: Retained<ActionButton>,
+    devices: Retained<NSView>,
+    device_rows: Vec<DeviceRow>,
     on_event: std::rc::Rc<dyn Fn(MediaEvent)>,
     timer: Option<Retained<NSTimer>>,
     outside_clicks: Option<Retained<AnyObject>>,
@@ -318,6 +380,27 @@ struct MenuBar {
 }
 
 impl MenuBar {
+    fn show_volume(&self, percent: i32) {
+        let previous = self.shown_volume.replace(percent);
+        if previous == percent {
+            return;
+        }
+        if percent == 0 || previous <= 0 {
+            let name = if percent == 0 { "speaker.slash.fill" } else { "speaker.wave.2.fill" };
+            self.speaker.setImage(symbol(name, "Громкость").as_deref());
+        }
+        self.slider.setToolTip(Some(&NSString::from_str(&format!("Громкость {percent}%"))));
+    }
+
+    fn collapse(&mut self) {
+        if self.devices.isHidden() { return; }
+        self.devices.setHidden(true);
+        self.device_rows.clear();
+        self.pill.setTitle(ns_string!("Где играет ▾"));
+        self.pill.set_hover(false);
+        self.popover.setContentSize(NSSize::new(MENU_WIDTH, HEIGHT));
+    }
+
     fn update_timer(&mut self) {
         if !self.popover.isShown() || !self.position.get().playing {
             if let Some(timer) = self.timer.take() {
@@ -416,7 +499,7 @@ fn rounded_fill(
     shape
 }
 
-fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
+pub(super) fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
     if !objc2::available!(macos = 11) {
         return None;
     }
@@ -483,7 +566,10 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
         button.setAction(Some(sel!(toggle:)));
     }
 
-    let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, MENU_WIDTH, 184.0));
+    let root = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, MENU_WIDTH, HEIGHT));
+    let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 36.0, MENU_WIDTH, HEIGHT - 36.0));
+    view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+    root.addSubview(&view);
     let label_color = NSColor::labelColor();
     let secondary = NSColor::secondaryLabelColor();
     let muted_fill = NSColor::quaternaryLabelColor();
@@ -558,7 +644,11 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
             button.setTarget(Some(&target));
             button.setAction(Some(sel!(activate:)));
         }
-        view.addSubview(button);
+        if tag < 4 {
+            view.addSubview(button);
+        } else {
+            root.addSubview(button);
+        }
     };
     let button = |tag, frame| {
         let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
@@ -598,9 +688,40 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
         &label_color,
     );
 
+    let speaker = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(12.0, 8.0, 19.0, 20.0));
+    speaker.setContentTintColor(Some(&secondary));
+    view.addSubview(&speaker);
+    // Включённых возможностей objc2-app-kit хватает для NSControl, его подкласс NSSlider
+    // создаём через AppKit напрямую, как и NSScrollView ниже.
+    let slider: Retained<NSControl> = unsafe {
+        msg_send![objc2::class!(NSSlider), sliderWithValue: 0.0_f64, minValue: 0.0_f64,
+            maxValue: 100.0_f64, target: &*target, action: sel!(volumeChanged:)]
+    };
+    slider.setControlSize(NSControlSize::Small);
+    slider.setFrame(rect(36.0, 8.0, 135.0, 20.0));
+    slider.setContinuous(true);
+    view.addSubview(&slider);
+    let pill_frame = rect(179.0, 6.0, 97.0, 24.0);
+    view.addSubview(&rounded_fill(mtm, pill_frame, 12.0, &muted_fill));
+    let pill: Retained<ActionButton> = unsafe {
+        msg_send![ActionButton::alloc(mtm), initWithFrame: pill_frame]
+    };
+    pill.setTitle(ns_string!("Где играет ▾"));
+    pill.setBordered(false);
+    pill.setWantsLayer(true);
+    if let Some(layer) = pill.layer() { layer.setCornerRadius(12.0); }
+    pill.set_hover(false);
+    unsafe {
+        pill.setTarget(Some(&target));
+        pill.setAction(Some(sel!(toggleDevices:)));
+    }
+    view.addSubview(&pill);
+    let devices = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 36.0, MENU_WIDTH, 0.0));
+    devices.setHidden(true);
+    root.addSubview(&devices);
     let separator = NSBox::initWithFrame(NSBox::alloc(mtm), rect(12.0, 34.0, 264.0, 1.0));
     separator.setBoxType(NSBoxType::Separator);
-    view.addSubview(&separator);
+    root.addSubview(&separator);
     let action_inset = 10.0;
     let action_height = 22.0;
     let quit_width = 64.0;
@@ -660,7 +781,7 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
     });
 
     let controller = NSViewController::new(mtm);
-    controller.setView(&view);
+    controller.setView(&root);
     let popover = NSPopover::new(mtm);
     popover.setBehavior(NSPopoverBehavior::Transient);
     popover.setAnimates(false);
@@ -670,7 +791,7 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
         unsafe { msg_send![&popover, setShouldHideAnchor: Bool::YES] }
     }
     popover.setContentViewController(Some(&controller));
-    popover.setContentSize(view.frame().size);
+    popover.setContentSize(root.frame().size);
     popover.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     BAR.with(|bar| {
         *bar.borrow_mut() = Some(MenuBar {
@@ -681,6 +802,12 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
             shown_track: None,
             popover,
             actions,
+            slider,
+            speaker,
+            shown_volume: Cell::new(-1),
+            pill,
+            devices,
+            device_rows: Vec::new(),
             on_event: std::rc::Rc::new(on_event),
             timer: None,
             outside_clicks: None,
@@ -705,6 +832,92 @@ pub(super) fn install(on_event: impl Fn(MediaEvent) + 'static) {
     });
     update(None, None, "", false, false, None);
     update_position(0.0, 0.0, false, true);
+}
+
+pub(super) fn update_volume(volume: f32) {
+    BAR.with_borrow(|bar| {
+        let Some(bar) = bar else { return };
+        let expected = (volume * 100.0).round() as i32;
+        // Пока мышь нажата, значением владеет NSSlider. Каждый тик сверяем сам
+        // ползунок, даже если движок после отпускания вернул тот же процент.
+        if bar.slider.isHighlighted() {
+            bar.show_volume(bar.slider.doubleValue().round() as i32);
+        } else {
+            if bar.slider.doubleValue() != expected as f64 {
+                bar.slider.setDoubleValue(expected as f64);
+            }
+            bar.show_volume(expected);
+        }
+    });
+}
+
+pub(super) fn draw_devices(list: &main_menu::Devices) {
+    BAR.with_borrow_mut(|bar| {
+        let Some(bar) = bar else { return };
+        if bar.devices.isHidden() {
+            return;
+        }
+        let mtm = bar.target.mtm();
+        let height = (list.rows.len() + 1) as f64 * ROW;
+        let visible = height.min(ROW * 3.0);
+        bar.devices.setSubviews(&NSArray::from_slice(&[]));
+        bar.devices.setFrameSize(NSSize::new(MENU_WIDTH, visible + ROW));
+        bar.device_rows.clear();
+        let button = |title: &str, tag, frame| {
+            let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
+            button.setBordered(false);
+            button.setTag(tag);
+            button.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+            button.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            button.setTitle(&NSString::from_str(title));
+            unsafe {
+                button.setTarget(Some(&bar.target));
+                button.setAction(Some(sel!(selectDevice:)));
+            }
+            button
+        };
+        let rows = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 248.0, height));
+        for (i, (id, name, icon, active)) in list.entries().enumerate() {
+            let y = height - (i + 1) as f64 * ROW;
+            let row = button(name, 0, rect(0.0, y, 225.0, ROW));
+            row.setEnabled(list.ready());
+            row.setImage(symbol(icon, name).as_deref());
+            row.setImagePosition(NSCellImagePosition::ImageLeft);
+            row.setAlignment(NSTextAlignment::Left);
+            row.setToolTip(Some(&NSString::from_str(name)));
+            rows.addSubview(&row);
+            if active {
+                let check = NSImageView::initWithFrame(
+                    NSImageView::alloc(mtm),
+                    rect(228.0, y + 5.0, 18.0, 18.0),
+                );
+                check.setImage(symbol("checkmark", "Активно").as_deref());
+                check.setContentTintColor(Some(&NSColor::controlAccentColor()));
+                rows.addSubview(&check);
+            }
+            bar.device_rows.push(DeviceRow {
+                button: row,
+                generation: list.generation,
+                id: id.map(str::to_owned),
+            });
+        }
+        let scroll: Retained<NSView> = unsafe {
+            let alloc: objc2::rc::Allocated<NSView> = msg_send![objc2::class!(NSScrollView), alloc];
+            let scroll: Retained<NSView> =
+                msg_send![alloc, initWithFrame: rect(12.0, ROW, 264.0, visible)];
+            let _: () = msg_send![&scroll, setDrawsBackground: Bool::NO];
+            let _: () = msg_send![&scroll, setHasVerticalScroller: Bool::new(height > visible)];
+            let _: () = msg_send![&scroll, setDocumentView: &*rows];
+            scroll
+        };
+        rows.scrollPoint(NSPoint::new(0.0, height - visible));
+        bar.devices.addSubview(&scroll);
+        let refresh = button(list.label(), -1, rect(12.0, 0.0, 264.0, ROW));
+        refresh.setEnabled(!list.busy());
+        refresh.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        bar.devices.addSubview(&refresh);
+        bar.popover.setContentSize(NSSize::new(MENU_WIDTH, HEIGHT + visible + ROW));
+    });
 }
 
 pub(super) fn update(

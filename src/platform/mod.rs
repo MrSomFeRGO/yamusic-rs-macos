@@ -1,6 +1,10 @@
 //! Системный слой десктопа: ОС, хранение токена, SMTC/MPRIS, трей, панель задач и Discord.
 
+#[cfg(target_os = "macos")]
+mod audio_route;
 pub mod discord;
+#[cfg(target_os = "macos")]
+pub(crate) mod main_menu;
 #[cfg(target_os = "linux")]
 pub mod mpris;
 #[cfg(target_os = "macos")]
@@ -106,6 +110,8 @@ pub fn cleanup_tray() {
     tray::remove();
     #[cfg(target_os = "macos")]
     {
+        audio_route::remove();
+        main_menu::remove();
         menubar::remove();
         nowplaying::remove();
     }
@@ -128,7 +134,10 @@ pub fn install_tray(on_event: impl Fn(MediaEvent) + 'static) {
 /// Подписаться на команды системного медиаплеера.
 pub fn install_media(player: &Player, on_event: impl Fn(MediaEvent) + Send + Sync + 'static) {
     #[cfg(target_os = "macos")]
-    nowplaying::install(player.clone(), on_event);
+    {
+        audio_route::install(player.clone());
+        nowplaying::install(player.clone(), on_event);
+    }
     #[cfg(windows)]
     smtc::spawn(player.clone(), move |e| {
         let ev = match e {

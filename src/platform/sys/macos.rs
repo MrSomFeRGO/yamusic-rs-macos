@@ -12,7 +12,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     ns_string, NSArray, NSActivityOptions, NSBundle, NSData, NSDictionary, NSHomeDirectory, NSLocale, NSProcessInfo,
-    NSNotificationCenter, NSString, NSURL,
+    NSNotificationCenter, NSString, NSURL, NSUserDefaults,
 };
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::WinitWindowAccessor;
@@ -67,6 +67,7 @@ pub fn system_light_theme() -> bool {
 struct ApplicationActions {
     reopen: fn(),
     quit: fn(),
+    open_url: fn(String),
 }
 
 static APP_ACTIONS: OnceLock<ApplicationActions> = OnceLock::new();
@@ -76,6 +77,7 @@ thread_local! {
     static FULLSCREEN_OBSERVERS: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(Vec::new()) };
     static FULLSCREEN_GENERATION: Cell<u64> = const { Cell::new(0) };
     static ACTIVE_SPACE_BEHAVIOR: RefCell<Option<(Retained<NSWindow>, NSWindowCollectionBehavior)>> = const { RefCell::new(None) };
+    static MINI_RESTORE_MOVE: Cell<bool> = const { Cell::new(false) };
     static ACTIVE_SPACE_GENERATION: Cell<u64> = const { Cell::new(0) };
     static DEFERRED_SPACE_RESTORE: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -87,11 +89,11 @@ pub fn reply_to_termination() {
     }
 }
 
-pub fn bind_application(reopen: fn(), quit: fn()) {
+pub fn bind_application(reopen: fn(), quit: fn(), open_url: fn(String)) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     let Some(delegate) = app.delegate() else { return };
-    let _ = APP_ACTIONS.set(ApplicationActions { reopen, quit });
+    let _ = APP_ACTIONS.set(ApplicationActions { reopen, quit, open_url });
 
     extern "C" fn should_reopen(_: &AnyObject, _: Sel, _: &NSApplication, _visible: Bool) -> Bool {
         let _ = slint::invoke_from_event_loop(|| {
@@ -114,6 +116,16 @@ pub fn bind_application(reopen: fn(), quit: fn()) {
         NSApplicationTerminateReply::TerminateNow
     }
 
+    extern "C" fn open_urls(_: &AnyObject, _: Sel, _: &NSApplication, urls: &NSArray<NSURL>) {
+        let Some(actions) = APP_ACTIONS.get() else { return };
+        for url in urls.iter() {
+            if let Some(value) = url.absoluteString() {
+                let link = value.to_string();
+                let _ = slint::invoke_from_event_loop(move || (actions.open_url)(link));
+            }
+        }
+    }
+
     extern "C" fn dock_menu(_: &AnyObject, _: Sel, _: &NSApplication) -> *mut NSMenu {
         MainThreadMarker::new()
             .and_then(super::menubar::dock_menu)
@@ -131,6 +143,9 @@ pub fn bind_application(reopen: fn(), quit: fn()) {
         objc2::ffi::class_addMethod(class, sel!(applicationShouldTerminate:),
             std::mem::transmute::<extern "C" fn(&AnyObject, Sel, &NSApplication) -> NSApplicationTerminateReply, Imp>(should_terminate),
             c"Q@:@".as_ptr());
+        objc2::ffi::class_addMethod(class, sel!(application:openURLs:),
+            std::mem::transmute::<extern "C" fn(&AnyObject, Sel, &NSApplication, &NSArray<NSURL>), Imp>(open_urls),
+            c"v@:@@".as_ptr());
         objc2::ffi::class_addMethod(class, sel!(applicationDockMenu:),
             std::mem::transmute::<extern "C" fn(&AnyObject, Sel, &NSApplication) -> *mut NSMenu, Imp>(dock_menu),
             c"@@:@".as_ptr());
@@ -151,8 +166,47 @@ fn window(w: &slint::Window) -> Option<Retained<NSWindow>> {
     }).flatten()
 }
 
+pub fn is_key_window(w: &slint::Window) -> bool {
+    window(w).is_some_and(|w| w.isKeyWindow())
+}
+
 pub fn created(w: &slint::Window) -> bool {
     window(w).is_some()
+}
+
+pub fn mini_all_spaces() -> bool {
+    NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("MiniAllSpaces"))
+}
+
+pub fn toggle_mini_all_spaces() {
+    NSUserDefaults::standardUserDefaults().setBool_forKey(!mini_all_spaces(), ns_string!("MiniAllSpaces"));
+}
+
+pub fn set_mini_all_spaces(w: &slint::Window, enabled: bool) {
+    let Some(w) = window(w) else { return };
+    if w.styleMask().contains(NSWindowStyleMask::FullScreen) { return; }
+    let behavior = w.collectionBehavior();
+    let join = NSWindowCollectionBehavior::CanJoinAllSpaces;
+    if behavior.contains(join) == enabled { return; }
+    // Отложенное восстановление после reveal не должно отменить смену режима.
+    let saved = ACTIVE_SPACE_BEHAVIOR.with_borrow_mut(|saved| {
+        saved.take_if(|(owner, _)| std::ptr::eq(&**owner, &*w))
+    });
+    let original = saved.map_or(behavior, |(_, original)| original);
+    let active = NSWindowCollectionBehavior::MoveToActiveSpace;
+    let wanted = if enabled {
+        MINI_RESTORE_MOVE.set(original.contains(active));
+        (original - active) | join
+    } else if MINI_RESTORE_MOVE.take() {
+        (original - join) | active
+    } else {
+        original - join
+    };
+    w.setCollectionBehavior(wanted);
+}
+
+pub fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
 /// Окно должно появляться на текущем рабочем столе (Space), а не на том, где его закрыли.
@@ -164,6 +218,9 @@ fn move_to_active_space(w: &NSWindow) -> bool {
         return false;
     }
     let behavior = w.collectionBehavior();
+    if behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces) {
+        return false;
+    }
     ACTIVE_SPACE_BEHAVIOR.with(|saved| {
         let mut saved = saved.borrow_mut();
         // Несколько показов подряд не должны затереть исходное поведение временным.
