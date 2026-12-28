@@ -141,6 +141,14 @@ fn changing_quality_discards_ready_and_inflight_prefetch() {
 }
 
 #[test]
+fn logout_clears_track_repeat() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.cmd(Cmd::Repeat(Repeat::One));
+    e.cmd(Cmd::Logout);
+    assert_eq!(e.q.repeat, Repeat::Off);
+}
+
+#[test]
 fn login_retries_after_network_error() {
     let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     e.api = Some(Api::new(""));

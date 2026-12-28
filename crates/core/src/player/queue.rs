@@ -51,6 +51,7 @@ impl QueueState {
         self.current = None;
         self.list = None;
         self.source = Source::Wave;
+        self.repeat = Repeat::Off;
     }
 
     pub fn clear_queue(&mut self) {
