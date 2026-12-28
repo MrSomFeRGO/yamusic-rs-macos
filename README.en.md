@@ -188,6 +188,13 @@ Settings → Interface → Classic. Sign-in, collection and settings are shared 
 
 Yes, `yamusic-rs.exe --tray`. A second launch doesn't open a second copy, it shows the open window.
 
+#### No sound on Linux
+
+The sound goes through ALSA, and on PipeWire and PulseAudio the sound server takes the card, so
+ALSA's "default" cannot be opened. RS then takes the output of the server itself: the pipewire or
+the pulse plugin. If none of them opens, the `pipewire-alsa` package is needed
+(`pulseaudio-alsa` for PulseAudio).
+
 #### Something broke
 
 The log is in `%APPDATA%\yamusic-rs\log.txt`, on Linux in `~/.config/yamusic-rs/log.txt`. The

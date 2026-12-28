@@ -51,20 +51,62 @@ fn open_surround() -> Option<Output> {
 }
 
 /// Только выход по умолчанию: `try_default` при неудаче молча берёт любое другое устройство (#53).
+/// Кроме него — выходы сервера звука, карты (`hw:…`) не берём.
 fn open_output() -> Result<Output, rodio::StreamError> {
     use rodio::cpal::traits::HostTrait;
     #[cfg(windows)]
     if let Some(out) = open_surround() {
         return Ok(out);
     }
-    let dev = rodio::cpal::default_host().default_output_device().ok_or(rodio::StreamError::NoDevice)?;
-    Output::open(&dev)
+    let host = rodio::cpal::default_host();
+    let mut last = None;
+    if let Some(dev) = host.default_output_device() {
+        match Output::open(&dev) {
+            Ok(out) => return Ok(out),
+            Err(e) => last = Some(e),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(out) = open_server_output(&host) {
+        return Ok(out);
+    }
+    Err(last.unwrap_or(rodio::StreamError::NoDevice))
 }
 
+/// ALSA-«default» на системе с PipeWire или PulseAudio смотрит на карту, которую сервер звука
+/// уже занял, и открыть её нельзя. Тогда звук идёт через сам сервер: плагином pipewire или
+/// pulse. Сырые карты (`hw:…`) не берём: это тот самый HDMI, из-за которого звук открывают
+/// только по умолчанию (#53).
+#[cfg(target_os = "linux")]
+fn open_server_output(host: &rodio::cpal::Host) -> Option<Output> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    let mut pulse = None;
+    for dev in host.devices().ok()? {
+        let Ok(name) = dev.name() else { continue };
+        if name != "pipewire" && name != "pulse" {
+            continue;
+        }
+        match Output::open(&dev) {
+            Ok(out) => {
+                log(format!("аудиовыход: {name}"));
+                if name == "pipewire" {
+                    return Some(out);
+                }
+                pulse = Some(out);
+            }
+            Err(e) => log(format!("аудиовыход {name}: {e}")),
+        }
+    }
+    pulse
+}
+
+/// Что сказать, когда звуковой выход не открылся.
 #[cfg(windows)]
 pub(super) const NO_OUTPUT: &str = "Не найдено аудиоустройство";
-#[cfg(not(windows))]
-pub(super) const NO_OUTPUT: &str = "Не открылся звуковой выход по умолчанию. Для PipeWire нужен pipewire-alsa";
+#[cfg(target_os = "linux")]
+pub(super) const NO_OUTPUT: &str = "Не открылся ни один звуковой выход. Для PipeWire нужен pipewire-alsa";
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(super) const NO_OUTPUT: &str = "Не найдено аудиоустройство";
 
 /// Сколько позиция может стоять на месте у играющего скачанного трека.
 const STALL_LIMIT: Duration = Duration::from_secs(3);

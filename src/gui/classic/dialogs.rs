@@ -23,6 +23,7 @@ struct Pick {
 thread_local! {
     static LYRICS: RefCell<Option<Track>> = const { RefCell::new(None) };
     static PICK: RefCell<Pick> = RefCell::default();
+    static PROMPT_PLAYLIST: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 /// Строка «Мне нравится» в окне выбора.
@@ -172,6 +173,8 @@ impl Ctx {
     pub(in crate::gui) fn open_prompt(&self, kind: &str) {
         let ui = self.ui();
         let (app, d) = (ui.global::<App>(), ui.global::<Dialogs>());
+        let Some((uid, playlist, _)) = self.own_playlist() else { return };
+        PROMPT_PLAYLIST.set(Some((uid, playlist)));
         let title = app.get_list_title();
         let (text, value) = match kind {
             "rename" => (crate::i18n::tr("Измените название плейлиста {0}"), title.clone()),
@@ -183,12 +186,29 @@ impl Ctx {
         d.set_prompt(kind.into());
     }
 
+    pub(in crate::gui) fn dismiss_dialogs(&self) {
+        let ui = self.ui();
+        let d = ui.global::<Dialogs>();
+        PROMPT_PLAYLIST.set(None);
+        d.set_prompt(SharedString::new());
+        d.set_prompt_value(SharedString::new());
+        d.set_picker_open(false);
+        d.set_picker(ModelRc::default());
+        d.set_lyrics_open(false);
+        PICK.set(Pick::default());
+        LYRICS.set(None);
+    }
+
     fn accept_prompt(self: &Rc<Self>, text: &str) {
         let ui = self.ui();
         let d = ui.global::<Dialogs>();
         let kind = d.get_prompt();
         d.set_prompt(SharedString::new());
         d.set_prompt_value(SharedString::new());
+        let target = PROMPT_PLAYLIST.take();
+        if kind != "create" && (target.is_none() || target != self.own_playlist().map(|(uid, kind, _)| (uid, kind))) {
+            return;
+        }
         match kind.as_str() {
             "create" if !text.trim().is_empty() => self.create_playlist(text.trim().to_string()),
             "rename" => self.list_save("name", text.to_string()),
@@ -215,7 +235,9 @@ impl Ctx {
         let ui = self.ui();
         let d = ui.global::<Dialogs>();
         if !d.get_prompt().is_empty() {
+            PROMPT_PLAYLIST.set(None);
             d.set_prompt(SharedString::new());
+            d.set_prompt_value(SharedString::new());
         } else if d.get_picker_open() {
             d.set_picker_open(false);
         } else if d.get_lyrics_open() {

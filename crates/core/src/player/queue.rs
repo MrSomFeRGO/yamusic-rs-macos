@@ -32,7 +32,7 @@ pub(super) struct QueueState {
     pub source: Source,
     pub list: Option<ListPlay>,
     pub queue: VecDeque<Track>,
-    /// Сколько треков в начале очереди вернулось туда по «назад»: пропуск в волне их не сбрасывает.
+    /// Начало очереди до последнего трека, возвращённого по «Назад», включая ручные вставки перед ним.
     pub returned: usize,
     pub history: Vec<Track>,
     /// Сколько последних записей истории относится к текущему проходу списка.
@@ -51,6 +51,7 @@ impl QueueState {
         self.current = None;
         self.list = None;
         self.source = Source::Wave;
+        self.repeat = Repeat::Off;
     }
 
     pub fn clear_queue(&mut self) {
@@ -64,6 +65,10 @@ impl QueueState {
             self.repeat = Repeat::Off;
         }
         self.source = src;
+    }
+
+    pub(super) fn set_repeat(&mut self, repeat: Repeat) {
+        self.repeat = if self.source.station().is_some() && repeat == Repeat::All { Repeat::Off } else { repeat };
     }
 
     pub fn is_wave(&self) -> bool {
@@ -139,6 +144,9 @@ impl QueueState {
             t.queue_index = usize::MAX;
         }
         if next {
+            if self.returned > 0 {
+                self.returned += tracks.len();
+            }
             for t in tracks.into_iter().rev() {
                 self.queue.push_front(t);
             }
@@ -152,9 +160,7 @@ impl QueueState {
             return false;
         }
         self.shuffle = on;
-        if self.list.is_none() {
-            return false;
-        }
+        let Some(list) = &mut self.list else { return false };
         let mut v: Vec<Track> = self.queue.drain(..).collect();
         if on {
             shuffle(&mut v);
@@ -163,6 +169,19 @@ impl QueueState {
             v.sort_by_key(|t| t.queue_index);
         }
         self.queue.extend(v);
+        // Первый отложенный трек продолжит воспроизведение после включения 18+.
+        if let Some((first, tail)) = list.deferred.make_contiguous().split_first_mut() {
+            let mut rest: Vec<_> = tail.iter().filter(|t| t.queue_index != usize::MAX).cloned().collect();
+            if on {
+                shuffle(&mut rest);
+            } else {
+                let start = first.queue_index.wrapping_add(1);
+                rest.sort_by_key(|t| (t.queue_index < start, t.queue_index));
+            }
+            for (slot, track) in tail.iter_mut().filter(|t| t.queue_index != usize::MAX).zip(rest) {
+                *slot = track;
+            }
+        }
         true
     }
 
@@ -171,6 +190,7 @@ impl QueueState {
             return false;
         }
         let skipped: Vec<Track> = self.queue.drain(..i).collect();
+        self.returned = self.returned.saturating_sub(i);
         if let Some(cur) = self.current.take() {
             self.history.push(cur);
             self.list_history += 1;
@@ -203,10 +223,16 @@ impl QueueState {
         }
     }
 
+    fn remove_explicit(&mut self) {
+        // Считаем только оставшиеся треки до границы, иначе в неё попадут новые рекомендации.
+        self.returned = self.queue.iter().take(self.returned).filter(|t| !t.explicit).count();
+        self.queue.retain(|t| !t.explicit);
+    }
+
     /// Фильтрация очереди при смене переключателя «Треки 18+».
     pub fn apply_explicit_filter(&mut self, allow: bool, wave: bool, skip_current: bool) {
         if wave {
-            self.queue.retain(|t| t.batch_id.is_empty());
+            self.retain_wave_refresh();
         }
         if !allow {
             if self.blocked_list() {
@@ -215,7 +241,7 @@ impl QueueState {
                 }
                 self.defer_explicit();
             } else {
-                self.queue.retain(|t| !t.explicit);
+                self.remove_explicit();
             }
         }
     }
@@ -230,7 +256,7 @@ impl QueueState {
                 self.queue.append(&mut list.deferred);
             }
         } else {
-            self.queue.retain(|t| !t.explicit);
+            self.remove_explicit();
         }
         let mut wave_after = None;
         if self.queue.is_empty() && self.list.is_some() && !blocked_list {
@@ -259,7 +285,7 @@ impl QueueState {
             }
         }
         if !crate::api::allow_explicit() {
-            self.queue.retain(|t| !t.explicit);
+            self.remove_explicit();
         }
         self.returned = self.returned.saturating_sub(1);
         (self.queue.pop_front(), wave_after)

@@ -362,6 +362,7 @@ fn queue_edits_keep_the_position_of_the_same_occurrence() {
 fn local_changes_during_remote_load_are_published_once() {
     for cmd in [None, Some(Cmd::PlayPause), Some(Cmd::Repeat(Repeat::All))] {
         let mut e = engine();
+        e.set_source(source());
         let (session, updates, _events) = Session::channel();
         e.ynison.session = Some(session);
         e.q.current = Some(track(1));

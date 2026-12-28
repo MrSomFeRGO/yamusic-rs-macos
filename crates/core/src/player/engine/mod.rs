@@ -228,6 +228,7 @@ impl Engine {
         self.current_buf = None;
         let mut s = self.sh();
         s.track = None;
+        s.resumed = false;
         s.source = Source::Wave;
         s.loading = false;
     }
@@ -656,7 +657,7 @@ impl Engine {
             }
             Cmd::Repeat(r) => {
                 if r != self.q.repeat {
-                    self.q.repeat = r;
+                    self.q.set_repeat(r);
                     self.publish_queue();
                 }
             }

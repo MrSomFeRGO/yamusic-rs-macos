@@ -1448,7 +1448,7 @@ component BlockView inherits Rectangle {
                         width: 22px;
                         height: 22px;
                         source: root.icons.play-small;
-                        colorize: T.fg;
+                        colorize: #000;
                     }
                 }
             }
@@ -1477,7 +1477,7 @@ component BlockView inherits Rectangle {
                 width: 36px;
                 height: 36px;
                 source: Pages.here && Now.playing ? root.icons.pause : root.icons.play;
-                colorize: T.fg;
+                colorize: #000;
             }
             TouchArea {
                 clicked => { Pages.action(root.index, 2); }

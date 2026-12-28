@@ -188,6 +188,12 @@ RS — обычная программа: интерфейс на [Slint](https:
 
 Да, `yamusic-rs.exe --tray`. Второй запуск не открывает вторую копию, а показывает уже открытое окно.
 
+#### Нет звука на Linux
+
+Звук идёт через ALSA, а на PipeWire и PulseAudio карту занимает сервер звука, и ALSA-«default» в неё
+не открывается. Тогда RS берёт выход самого сервера: плагин pipewire или pulse. Если не открылся
+ни один, нужен пакет `pipewire-alsa` (`pulseaudio-alsa` для PulseAudio).
+
 #### Что-то сломалось
 
 Лог лежит в `%APPDATA%\yamusic-rs\log.txt`, на Linux в `~/.config/yamusic-rs/log.txt`. API Яндекса

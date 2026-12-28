@@ -870,6 +870,10 @@ impl Item for SwipeGestureHandler {
                     .pressed_position()
                     .apply_pin(self)
                     .set(crate::lengths::logical_position_to_api(*position));
+                if !self.handles_any() {
+                    self.pressed.set(false);
+                    return InputEventFilterResult::ForwardAndIgnore;
+                }
                 self.pressed.set(true);
                 InputEventFilterResult::DelayForwarding(
                     super::flickable::FORWARD_DELAY.as_millis() as _
@@ -1026,6 +1030,29 @@ impl SwipeGestureHandler {
             Self::FIELD_OFFSETS.swiping().apply_pin(self).set(false);
             Self::FIELD_OFFSETS.cancelled().apply_pin(self).call(&());
         }
+    }
+
+    fn handles_any(self: Pin<&Self>) -> bool {
+        self.handle_swipe_left()
+            || self.handle_swipe_right()
+            || self.handle_swipe_up()
+            || self.handle_swipe_down()
+    }
+
+    pub(crate) fn is_unhandled_swipe(self: Pin<&Self>, position: &LogicalPoint) -> bool {
+        if !self.pressed.get() || self.swiping() || self.is_over_threshold(position) {
+            return false;
+        }
+        let pressed_pos = self.pressed_position();
+        let dx = position.x - pressed_pos.x as Coord;
+        let dy = position.y - pressed_pos.y as Coord;
+        let threshold = super::flickable::DISTANCE_THRESHOLD.get();
+        (dx.abs() > threshold
+            && !(dx < 0 as Coord && self.handle_swipe_left())
+            && !(dx > 0 as Coord && self.handle_swipe_right()))
+            || (dy.abs() > threshold
+                && !(dy < 0 as Coord && self.handle_swipe_up())
+                && !(dy > 0 as Coord && self.handle_swipe_down()))
     }
 
     fn is_over_threshold(self: Pin<&Self>, position: &LogicalPoint) -> bool {

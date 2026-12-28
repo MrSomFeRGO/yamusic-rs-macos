@@ -146,12 +146,18 @@ impl Api {
     /// Понравившиеся исполнители, как на странице «Исполнители» коллекции.
     pub fn liked_artists(&self, uid: &str) -> Res<Vec<Artist>> {
         let mut out = Vec::new();
-        for page in 0..10 {
+        let mut seen = std::collections::HashSet::new();
+        let mut received = 0;
+        for page in 0.. {
             let v = self.get_raw(&format!("/users/{uid}/likes/artists/page?page={page}&pageSize=100"))?;
-            let batch: Vec<Artist> = v.get("artists").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(parse_artist).collect()).unwrap_or_default();
-            let n = batch.len();
-            out.extend(batch);
-            if n < 100 {
+            let Some(rows) = v.get("artists").and_then(Value::as_array) else { break };
+            let before = out.len();
+            out.extend(rows.iter().filter_map(parse_artist).filter(|artist| seen.insert(artist.id.clone())));
+            received += rows.len() as u64;
+            let total = v.pointer("/pager/total").and_then(Value::as_u64);
+            // С известным total промежуточная страница может целиком повторять предыдущую.
+            // Без total останавливаемся и на повторе последней страницы.
+            if rows.is_empty() || total.map_or(rows.len() < 100 || out.len() == before, |n| received >= n) {
                 break;
             }
         }
@@ -427,4 +433,53 @@ fn audio_mime(name: &str) -> &'static str {
         "wma" => "audio/x-ms-wma",
         _ => "application/octet-stream",
     }
+}
+
+#[cfg(test)]
+fn check_liked_artist_pages(pages: Vec<std::ops::Range<usize>>, total: Option<usize>, expected: Vec<usize>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let api = Api::local_server(format!("http://{}", listener.local_addr().unwrap()));
+    let page_count = pages.len();
+    let (sent, received) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for (page, ids) in pages.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains(&format!("page={page}&pageSize=100")));
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            }
+            sent.send(page).unwrap();
+            let rows = ids.map(|id| json!({"id":id,"name":"artist"})).collect::<Vec<_>>();
+            let body = json!({"artists":rows,"pager":{"total":total,"perPage":100,"page":page}}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let artists = api.liked_artists("user").unwrap();
+    let ids: Vec<_> = artists.iter().map(|artist| artist.id.parse::<usize>().unwrap()).collect();
+    assert_eq!(ids.len(), expected.len());
+    assert_eq!(ids, expected);
+    // Если клиент пропустил страницу с повтором, join ждал бы accept бесконечно.
+    assert_eq!(received.try_iter().count(), page_count);
+    server.join().unwrap();
+}
+
+#[test]
+fn liked_artists_includes_page_eleven() {
+    let pages = (0..11).map(|page| page * 100..((page + 1) * 100).min(1001)).collect();
+    check_liked_artist_pages(pages, Some(1001), (0..1001).collect());
+}
+
+#[test]
+fn liked_artists_continues_after_a_duplicate_page() {
+    check_liked_artist_pages(vec![0..100, 0..100, 200..300], Some(300), (0..100).chain(200..300).collect());
+}
+
+#[test]
+fn liked_artists_stops_on_repeated_page_without_total() {
+    check_liked_artist_pages(vec![0..100, 0..100], None, (0..100).collect());
 }

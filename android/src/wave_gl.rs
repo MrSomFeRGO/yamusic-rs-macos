@@ -104,6 +104,8 @@ pub struct Wave {
     time: f32,
     /// Прошлый кадр с движением: от него отсчитывается ход времени.
     last_tick: Option<Instant>,
+    /// Нужно ли пересчитать текстуру волны перед блитом на экран.
+    dirty: bool,
     alpha: Tween,
     blobs: Tween,
     from: Palette,
@@ -188,6 +190,7 @@ impl Wave {
             u,
             time: random_start(),
             last_tick: None,
+            dirty: true,
             alpha,
             blobs,
             from: palette,
@@ -208,6 +211,7 @@ impl Wave {
         self.mix = Tween::new(0.0);
         self.mix.go(1.0, TRANSITION_MS, now);
         self.mood = mood;
+        self.dirty = true;
         true
     }
 
@@ -261,6 +265,7 @@ impl Wave {
                 gl.delete_texture(old.tex);
             }
             self.target = make_target(gl, tw, th).ok();
+            self.dirty = true;
         }
         let Some(target) = &self.target else {
             self.restore(&saved);
@@ -279,30 +284,39 @@ impl Wave {
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 0, 0);
 
-        // Волна в маленькую текстуру.
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
-        gl.viewport(0, 0, tw, th);
-        gl.use_program(Some(self.wave));
-        let u = &self.u;
-        gl.uniform_1_f32(u.time.as_ref(), self.time);
-        gl.uniform_1_f32(u.alpha.as_ref(), self.alpha.get(now));
-        gl.uniform_1_f32(u.blobs_alpha.as_ref(), self.blobs.get(now));
-        gl.uniform_2_f32(u.size.as_ref(), tw as f32, th as f32);
-        gl.uniform_1_f32(u.offset_x.as_ref(), 0.0);
-        gl.uniform_1_f32(u.offset_y.as_ref(), SCENE_OFFSET_Y);
-        gl.uniform_1_f32(u.scale.as_ref(), 1.0);
-        gl.uniform_1_f32_slice(u.audio.as_ref(), &[0.0; 3]);
-        gl.uniform_3_f32(u.background.as_ref(), 0.0, 0.0, 0.0);
-        gl.uniform_3_f32(u.gradient.as_ref(), 0.0, 0.0, 0.0);
-        let colors: Vec<f32> = self.palette(now).iter().flatten().copied().collect();
-        gl.uniform_3_f32_slice(u.color.as_ref(), &colors);
-        gl.uniform_1_f32_slice(u.react.as_ref(), &[0.0; 3]);
-        gl.uniform_3_f32_slice(u.rotation.as_ref(), &[-0.3, 0.3, 0.2, -0.3, -0.3, -0.2, -0.3, -0.3, 0.2]);
-        gl.uniform_1_f32(u.interaction.as_ref(), 0.0);
-        gl.uniform_2_f32(u.point.as_ref(), 0.0, 0.0);
-        gl.uniform_1_f32(u.horizontal.as_ref(), 0.0);
-        gl.uniform_1_i32(u.volume.as_ref(), 0);
-        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        // Волна в маленькую текстуру: при неподвижной картинке пересчёт шейдера не нужен.
+        let animating = self.animating();
+        if self.dirty || motion == Motion::Moving || animating {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+            gl.viewport(0, 0, tw, th);
+            gl.use_program(Some(self.wave));
+            let u = &self.u;
+            gl.uniform_1_f32(u.time.as_ref(), self.time);
+            gl.uniform_1_f32(u.alpha.as_ref(), self.alpha.get(now));
+            gl.uniform_1_f32(u.blobs_alpha.as_ref(), self.blobs.get(now));
+            gl.uniform_2_f32(u.size.as_ref(), tw as f32, th as f32);
+            gl.uniform_1_f32(u.offset_x.as_ref(), 0.0);
+            gl.uniform_1_f32(u.offset_y.as_ref(), SCENE_OFFSET_Y);
+            gl.uniform_1_f32(u.scale.as_ref(), 1.0);
+            gl.uniform_1_f32_slice(u.audio.as_ref(), &[0.0; 3]);
+            gl.uniform_3_f32(u.background.as_ref(), 0.0, 0.0, 0.0);
+            gl.uniform_3_f32(u.gradient.as_ref(), 0.0, 0.0, 0.0);
+            let palette = self.palette(now);
+            let mut colors = [0.0f32; 18];
+            for (i, c) in palette.iter().enumerate() {
+                colors[i * 3..i * 3 + 3].copy_from_slice(c);
+            }
+            gl.uniform_3_f32_slice(u.color.as_ref(), &colors);
+            gl.uniform_1_f32_slice(u.react.as_ref(), &[0.0; 3]);
+            gl.uniform_3_f32_slice(u.rotation.as_ref(), &[-0.3, 0.3, 0.2, -0.3, -0.3, -0.2, -0.3, -0.3, 0.2]);
+            gl.uniform_1_f32(u.interaction.as_ref(), 0.0);
+            gl.uniform_2_f32(u.point.as_ref(), 0.0, 0.0);
+            gl.uniform_1_f32(u.horizontal.as_ref(), 0.0);
+            gl.uniform_1_i32(u.volume.as_ref(), 0);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            // Если переход ещё идёт, пересчитать ещё раз после его завершения до точного t = 1.0.
+            self.dirty = animating;
+        }
 
         // Растянуть на экран с билинейной фильтрацией.
         gl.bind_framebuffer(glow::FRAMEBUFFER, native(saved.framebuffer as i32).map(glow::NativeFramebuffer));

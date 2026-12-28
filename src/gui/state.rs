@@ -98,6 +98,8 @@ pub(super) struct CollectionState {
     pub playlists: Vec<Playlist>,
     pub albums: Vec<Album>,
     pub shown: Option<Arc<Data>>,
+    /// Ширина карточек, под которую взяты обложки, и прежняя: её обложки видны, пока грузятся новые.
+    pub card_w: [f32; 2],
     pub pl_tab: usize,
     pub album_tab: usize,
     pub liked_albums: HashSet<String>,
@@ -189,6 +191,8 @@ pub(super) struct PlaybackUiState {
     pub queue_ids: Vec<String>,
     pub trailer: Option<Trailer>,
     pub plays_sent: u64,
+    /// Последняя ошибка плеера: одно и то же сообщение показываем один раз.
+    pub error: Option<String>,
 }
 
 /// Станции «Радио» классического интерфейса.
