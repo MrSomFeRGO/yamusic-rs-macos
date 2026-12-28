@@ -445,7 +445,7 @@ export component App inherits EdgeSwipeGuard {
                     property <length> shift: self.pressed && Now.has-track ? self.mouse-x - self.pressed-x : 0px;
                     property <bool> swiping: self.pressed;
                     pointer-event(e) => {
-                        if e.kind == PointerEventKind.up && Now.has-track {
+                        if e.kind == PointerEventKind.up && Now.has-track && abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y) {
                             if self.mouse-x - self.pressed-x < -60px {
                                 Now.next();
                             } else if self.mouse-x - self.pressed-x > 60px {
