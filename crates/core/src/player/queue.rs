@@ -157,9 +157,7 @@ impl QueueState {
             return false;
         }
         self.shuffle = on;
-        if self.list.is_none() {
-            return false;
-        }
+        let Some(list) = &mut self.list else { return false };
         let mut v: Vec<Track> = self.queue.drain(..).collect();
         if on {
             shuffle(&mut v);
@@ -168,6 +166,19 @@ impl QueueState {
             v.sort_by_key(|t| t.queue_index);
         }
         self.queue.extend(v);
+        // Первый отложенный трек продолжит воспроизведение после включения 18+.
+        if let Some((first, tail)) = list.deferred.make_contiguous().split_first_mut() {
+            let mut rest: Vec<_> = tail.iter().filter(|t| t.queue_index != usize::MAX).cloned().collect();
+            if on {
+                shuffle(&mut rest);
+            } else {
+                let start = first.queue_index.wrapping_add(1);
+                rest.sort_by_key(|t| (t.queue_index < start, t.queue_index));
+            }
+            for (slot, track) in tail.iter_mut().filter(|t| t.queue_index != usize::MAX).zip(rest) {
+                *slot = track;
+            }
+        }
         true
     }
 

@@ -302,6 +302,22 @@ fn queued_likes_keep_the_last_saved_state_on_error() {
 }
 
 #[test]
+fn unshuffle_restores_deferred_list_order() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let tracks = ["A", "B", "C", "D"].map(|id| {
+        crate::api::parse_track(&serde_json::json!({"id":id, "title":id, "explicit":true})).unwrap()
+    });
+    e.q.prepare_play_list(tracks.into(), 0, After::Loop);
+    e.q.shuffle = true;
+    let list = e.q.list.as_ref().unwrap();
+    e.q.queue = [1, 3, 0, 2].map(|i| list.all[i].clone()).into();
+    e.q.defer_explicit();
+    assert!(e.q.queue.is_empty());
+    e.q.set_shuffle(false);
+    assert_eq!(e.q.list.unwrap().deferred.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["B", "C", "D", "A"]);
+}
+
+#[test]
 fn explicit_filter_survives_repeat_and_previous() {
     let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     let blocked = crate::api::parse_track(&serde_json::json!({"id":1,"title":"E","explicit":true})).unwrap();
