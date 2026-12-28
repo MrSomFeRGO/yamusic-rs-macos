@@ -98,6 +98,8 @@ pub(super) struct CollectionState {
     pub playlists: Vec<Playlist>,
     pub albums: Vec<Album>,
     pub shown: Option<Arc<Data>>,
+    /// Ширина карточек, под которую взяты обложки, и прежняя: её обложки видны, пока грузятся новые.
+    pub card_w: [f32; 2],
     pub pl_tab: usize,
     pub album_tab: usize,
     pub liked_albums: HashSet<String>,

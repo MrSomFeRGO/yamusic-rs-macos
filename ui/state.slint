@@ -636,6 +636,9 @@ export global App {
     callback resize-window(int);
     callback toggle-maximize();
     callback window-resized();
+    // Ширина карточек Коллекции и «Исполнителей»: обложки грузятся ровно под неё.
+    in-out property <length> card-w: 186px;
+    callback card-resized();
     // Во сколько раз интерфейс увеличен от 1920 CSS-пикселей ширины (для размеров, заданных в px).
     in property <float> ui-scale: 1;
     // Полный масштаб окна (DPI × ui-scale): сколько физических пикселей в 1px.

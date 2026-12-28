@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use yamusic_core::api::{album_card, target, Card, Collection, Pin};
 use yamusic_core::data::net_store::{Data, Net};
 use yamusic_core::fmt::{listen_time, tracks_word};
@@ -12,7 +12,7 @@ use yamusic_core::player::{After, Cmd, ListKind, Source};
 
 use crate::gui::{classic, with_ctx, App, CardItem, Ctx, Icons, Page, PinItem, TopArtistItem, VibeRoomItem};
 use crate::platform::sys;
-use crate::gui::covers::CoverModel;
+use crate::gui::covers::{Cover, CoverModel};
 
 impl Ctx {
     pub(in crate::gui) fn set_pins(self: &Rc<Self>, pins: Vec<Pin>) {
@@ -289,12 +289,18 @@ impl Ctx {
     fn set_top_artists(self: &Rc<Self>, c: &yamusic_core::api::Collection) {
         let ui = self.ui();
         let app = ui.global::<App>();
+        let w = if app.get_classic() { 186.0 } else { app.get_card_w() };
+        let was = self.st.borrow().collection.card_w[0];
+        if w != was {
+            self.st.borrow_mut().collection.card_w = [w, was];
+        }
+        let [css, was] = self.st.borrow().collection.card_w;
         let top = Rc::new(VecModel::from(
             c.top_artists
                 .iter()
                 .map(|a| TopArtistItem {
                     name: a.artist.name.clone().into(),
-                    cover: Image::default(),
+                    cover: a.artist.cover.as_deref().and_then(|uri| self.images.cached(&yamusic_core::api::pic(uri, self.size_for(css)), self.size_for(was))).unwrap_or_default(),
                     rank: a.position.to_string().into(),
                     trend: match (a.position, a.progress.as_str()) {
                         (1, _) => 0,
@@ -309,9 +315,18 @@ impl Ctx {
         ));
         app.set_top_artists(ModelRc::from(top.clone()));
         for (i, a) in c.top_artists.iter().enumerate() {
-            self.load_cover(&top, i, a.artist.cover.as_deref(), 191.0, |r, img| r.cover = img);
+            self.load_cover(&top, i, a.artist.cover.as_deref(), css, |r, img| r.cover = img);
         }
         self.show_album_tab();
+    }
+
+    /// Обложки под нынешнюю ширину карточек.
+    fn refit_covers(self: &Rc<Self>) {
+        let w = self.ui().global::<App>().get_card_w();
+        if self.st.borrow().collection.card_w[0] != w {
+            self.show_my_top();
+            self.show_playlist_tab();
+        }
     }
 
     fn show_playlist_tab(self: &Rc<Self>) {
@@ -322,6 +337,7 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_playlist_tab(tab as i32);
+        let css = self.st.borrow().collection.card_w[0];
         let rows = pls
             .iter()
             .map(|p| {
@@ -332,7 +348,7 @@ impl Ctx {
                     line3: if p.description.is_empty() { String::new() } else { classic::tracks_or_none(p.track_count) }.into(),
                     ..Default::default()
                 };
-                (item, self.cover(p.covers.first().map(|s| s.as_str()), 186.0, |r: &mut CardItem, img| r.cover = img).into_iter().collect())
+                (item, self.cover(p.covers.first().map(|s| s.as_str()), css, |r: &mut CardItem, img| r.cover = img).into_iter().collect())
             })
             .collect();
         let (mut pls, mut rows): (Vec<_>, Vec<_>) = (pls, rows);
@@ -341,8 +357,14 @@ impl Ctx {
             pls.insert(0, likes);
             rows.insert(0, row);
         }
-        app.set_playlists(ModelRc::from(CoverModel::new(&self.images, rows)));
+        app.set_playlists(self.collection_cards(rows));
         self.st.borrow_mut().collection.playlists = pls;
+    }
+
+    fn collection_cards(&self, rows: Vec<(CardItem, Vec<Cover<CardItem>>)>) -> ModelRc<CardItem> {
+        let model = CoverModel::new(&self.images, rows);
+        model.was.set(self.size_for(self.st.borrow().collection.card_w[1]));
+        ModelRc::from(model)
     }
 
     pub(in crate::gui) fn show_album_tab(self: &Rc<Self>) {
@@ -354,6 +376,7 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_album_tab(tab as i32);
+        let css = self.st.borrow().collection.card_w[0];
         let rows = albums
             .iter()
             .map(|a| {
@@ -364,10 +387,10 @@ impl Ctx {
                     line3: album_card(a).year.to_lowercase().into(),
                     ..Default::default()
                 };
-                (item, self.cover(a.cover.as_deref(), 186.0, |r: &mut CardItem, img| r.cover = img).into_iter().collect())
+                (item, self.cover(a.cover.as_deref(), css, |r: &mut CardItem, img| r.cover = img).into_iter().collect())
             })
             .collect();
-        app.set_albums(ModelRc::from(CoverModel::new(&self.images, rows)));
+        app.set_albums(self.collection_cards(rows));
         self.st.borrow_mut().collection.albums = albums;
     }
 
@@ -413,6 +436,11 @@ pub(super) fn bind(app: &App) {
                 c.show_menu(vec![item], x, y, true);
             }
         })
+    });
+    let refit = Timer::default();
+    app.on_card_resized(move || {
+        // Окно ещё тянут или меню сворачивается: грузим, когда ширина установится.
+        refit.start(TimerMode::SingleShot, Duration::from_millis(200), || with_ctx(|c| c.refit_covers()));
     });
     app.on_open_likes(|| with_ctx(|c| c.navigate(Page::List, Some("likes".into()), true)));
     app.on_open_playlist(|i| {

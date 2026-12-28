@@ -13,7 +13,9 @@ export component MyArtistsPage inherits Rectangle {
         mouse-drag-pan-enabled: false;
         property <length> w: self.width - 2 * pad;
         property <int> tc: max(2, floor((w + 20px) / 248px));
-        property <length> ts: (w - (tc - 1) * 24px) / tc;
+        property <length> ts: floor((w - (tc - 1) * 24px) / tc / 1phx) * 1phx;
+        init => { App.card-w = self.ts; App.card-resized(); }
+        changed ts => { App.card-w = self.ts; App.card-resized(); }
         property <int> trows: ceil(App.top-artists.length / tc);
         property <length> top-y: 96px;
         property <length> top-h: App.top-artists.length > 0 ? 56px + trows * (ts + 112px) - 24px : 0px;
@@ -53,7 +55,7 @@ export component MyArtistsPage inherits Rectangle {
             color: Theme.controls-color-primary-text-enabled-variant;
         }
         for a[i] in App.top-artists: Rectangle {
-            x: pad + mod(i, flick.tc) * (flick.ts + 24px);
+            x: pad + round(mod(i, flick.tc) * (flick.w + 24px) / flick.tc / 1phx) * 1phx;
             y: flick.top-y + 56px + floor(i / flick.tc) * (flick.ts + 112px);
             width: flick.ts;
             height: flick.ts + 64px;

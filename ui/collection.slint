@@ -12,18 +12,18 @@ component EntityCard inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
     callback clicked;
-    height: 186px + 8px + 18px + (subtitle != "" ? 18px : 0px);
+    height: self.width + 8px + 18px + (subtitle != "" ? 18px : 0px);
     Cover {
         y: 0;
-        width: 186px;
-        height: 186px;
+        width: parent.width;
+        height: parent.width;
         radius: Theme.radius-size-l;
         source: cover;
         if ta.has-hover: Rectangle { background: #0000001a; }
     }
     Label {
-        y: 194px;
-        width: 186px;
+        y: parent.width + 8px;
+        width: parent.width;
         text: title;
         overflow: elide;
         font-size: Theme.font-size-label-s;
@@ -31,8 +31,8 @@ component EntityCard inherits Rectangle {
         color: Theme.controls-color-primary-text-enabled-variant;
     }
     if subtitle != "": Label {
-        y: 212px;
-        width: 186px;
+        y: parent.width + 26px;
+        width: parent.width;
         text: subtitle;
         overflow: elide;
         font-size: Theme.font-size-label-s;
@@ -113,8 +113,15 @@ component VibeRoomCard inherits Rectangle {
 component CollectionContent inherits TouchArea {
     property <length> pad: 25px;
     property <length> col-w: (self.width - 2 * pad - 24px) / 2;
-    // Карточки по 186 px, между ними 16 px. У правого края допускаем 1 px.
-    property <int> card-count: max(0, floor((self.width - 2 * pad + 17px) / 202px));
+    // Карточки от 170 px через 16 px делят всю ширину поровну, как в каруселях оригинала:
+    // последняя видна целиком в окне любой ширины.
+    property <int> card-count: max(1, floor((self.width - 2 * pad + 16px) / 186px));
+    property <length> card-step: (self.width - 2 * pad + 16px) / card-count;
+    // Целыми пикселями экрана: такая же обложка ложится 1:1, иначе её пересчитывает каждый кадр.
+    property <length> card-w: floor((card-step - 16px) / 1phx) * 1phx;
+    pure function card-x(i: int) -> length { round(i * root.card-step / 1phx) * 1phx }
+    init => { App.card-w = root.card-w; App.card-resized(); }
+    changed card-w => { App.card-w = root.card-w; App.card-resized(); }
 
     flick := Flickable {
         mouse-drag-pan-enabled: false;
@@ -204,23 +211,23 @@ component CollectionContent inherits TouchArea {
 
             // «Любимые исполнители»: топ месяца.
             if App.top-artists.length > 0: Rectangle {
-                height: 342px;
-                clip: true;
+                height: 45px + root.card-w + 64px + 42px;
                 BlockHeader { x: 0; y: 0; text: T.t("Любимые исполнители"); clicked => { App.navigate(Page.artists); } }
-                for a[i] in App.top-artists: Rectangle {
-                    x: i * 207px;
+                for i in min(App.top-artists.length, root.card-count): Rectangle {
+                    property <TopArtistItem> a: App.top-artists[i];
+                    x: root.card-x(i);
                     y: 45px;
-                    width: 191px;
-                    height: 191px + 64px;
+                    width: root.card-w;
+                    height: root.card-w + 64px;
                     Cover {
                         y: 0;
-                        width: 191px;
-                        height: 191px;
+                        width: parent.width;
+                        height: parent.width;
                         round: true;
                         source: a.cover;
                     }
                     HorizontalLayout {
-                        y: 199px;
+                        y: parent.width + 8px;
                         width: parent.width;
                         height: 20px;
                         alignment: center;
@@ -237,7 +244,7 @@ component CollectionContent inherits TouchArea {
                         }
                     }
                     Label {
-                        y: 220px;
+                        y: parent.width + 29px;
                         width: parent.width;
                         horizontal-alignment: center;
                         text: a.name;
@@ -247,7 +254,7 @@ component CollectionContent inherits TouchArea {
                         color: Theme.controls-color-primary-text-enabled-variant;
                     }
                     Label {
-                        y: 237px;
+                        y: parent.width + 46px;
                         width: parent.width;
                         horizontal-alignment: center;
                         text: a.time;
@@ -262,9 +269,9 @@ component CollectionContent inherits TouchArea {
                 }
             }
 
-            // «Мои плейлисты»: вкладки и карточки 186.
+            // «Мои плейлисты»: вкладки и карточки.
             Rectangle {
-                height: 402px;
+                height: 89px + root.card-w + 127px;
                 property <int> shift: App.playlist-tab == 0 ? 1 : 0;
                 BlockHeader { x: 0; y: 0; text: T.t("Мои плейлисты"); clicked => { App.open-grid("playlists", T.t("Плейлисты")); } }
                 HorizontalLayout {
@@ -281,18 +288,18 @@ component CollectionContent inherits TouchArea {
                 if shift == 1: Rectangle {
                     x: 0;
                     y: 89px;
-                    width: 186px;
-                    height: 186px + 26px;
+                    width: root.card-w;
+                    height: root.card-w + 26px;
                     Rectangle {
                         y: 0;
-                        height: 186px;
+                        height: root.card-w;
                         border-radius: Theme.radius-size-s;
                         background: new-ta.has-hover ? Theme.controls-color-secondary-default-enabled : Theme.controls-color-secondary-default-disabled;
                         animate background { duration: App.motion ? 150ms : 0ms; }
                         Icon { source: Icons.add-large; size: 40px; colorize: Theme.controls-color-primary-text-enabled; }
                     }
                     Label {
-                        y: 194px;
+                        y: root.card-w + 8px;
                         text: T.t("Новый плейлист");
                         font-size: Theme.font-size-label-s;
                         font-weight: 500;
@@ -304,9 +311,9 @@ component CollectionContent inherits TouchArea {
                     }
                 }
                 for i in min(App.playlists.length, max(0, root.card-count - shift)): CardTile {
-                    x: (i + parent.shift) * 202px;
+                    x: root.card-x(i + parent.shift);
                     y: 89px;
-                    size: 186px;
+                    size: root.card-w;
                     item: App.playlists[i];
                     clicked => { App.open-playlist(i); }
                 }
@@ -343,7 +350,7 @@ component CollectionContent inherits TouchArea {
 
             // «Любимые альбомы».
             if App.albums.length > 0: Rectangle {
-                height: 420px;
+                height: 89px + root.card-w + 145px;
                 BlockHeader { x: 0; y: 0; text: T.t("Любимые альбомы"); clicked => { App.open-grid("albums", T.t("Любимые альбомы")); } }
                 HorizontalLayout {
                     y: 37px;
@@ -357,9 +364,9 @@ component CollectionContent inherits TouchArea {
                     }
                 }
                 for i in min(App.albums.length, root.card-count): EntityCard {
-                    x: i * 202px;
+                    x: root.card-x(i);
                     y: 89px;
-                    width: 186px;
+                    width: root.card-w;
                     cover: App.albums[i].cover;
                     title: App.albums[i].title;
                     subtitle: App.albums[i].subtitle;
