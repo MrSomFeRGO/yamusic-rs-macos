@@ -240,6 +240,8 @@ struct Anim {
     at: slint::LogicalPosition,
     /// Сколько уже отдано странице.
     applied: [f64; 2],
+    /// Пиксель экрана в логических.
+    px: f64,
 }
 
 #[derive(Default)]
@@ -290,8 +292,16 @@ fn dispatch(at: slint::LogicalPosition, dx: f32, dy: f32) {
     });
 }
 
+/// Целыми пикселями экрана (`px` — пиксель в логических), как Chromium: дробный сдвиг текст,
+/// обложки и плашки округляют вразнобой, и строки дрожат.
+fn whole(v: [f64; 2], px: f64) -> [f64; 2] {
+    v.map(|v| (v / px).round() * px)
+}
+
 /// Колёсико сдвинуло на (`dx`, `dy`) логических пикселей в точке `at`.
 fn scroll(at: slint::LogicalPosition, dx: f32, dy: f32) {
+    let mut px = 1.0;
+    with_ctx(|c| px = 1.0 / c.ui().window().scale_factor() as f64);
     let start_timer = SMOOTH.with(|s| {
         let mut s = s.borrow_mut();
         let now = Instant::now();
@@ -305,7 +315,7 @@ fn scroll(at: slint::LogicalPosition, dx: f32, dy: f32) {
                 false
             }
             None => {
-                s.anim = Some(Anim { curve: Curve::new([dx as f64, dy as f64]), start: now, at, applied: [0.0; 2] });
+                s.anim = Some(Anim { curve: Curve::new([dx as f64, dy as f64]), start: now, at, applied: [0.0; 2], px });
                 true
             }
         }
@@ -335,7 +345,7 @@ fn tick() {
         let mut s = s.borrow_mut();
         let a = s.anim.as_mut()?;
         let t = a.start.elapsed().as_secs_f64();
-        let v = a.curve.value(t);
+        let v = whole(a.curve.value(t), a.px);
         let d = sub(v, a.applied);
         a.applied = v;
         let step = (a.at, d);
@@ -422,5 +432,19 @@ mod tests {
         let total = c.duration();
         c.update_target(0.05, [0.0, 100.0]);
         assert_eq!(c.duration(), total);
+    }
+
+    #[test]
+    fn steps_are_whole_screen_pixels() {
+        // Масштаб 125%: пиксель экрана — 0,8 логического.
+        let (c, px) = (Curve::new([0.0, 100.0]), 0.8);
+        let mut prev = 0.0;
+        for frame in 0..=48 {
+            let y = whole(c.value(frame as f64 / 240.0), px)[1];
+            let step = (y - prev) / px;
+            assert!(step >= 0.0 && close(step, step.round(), 1e-9), "{frame}: {step}");
+            prev = y;
+        }
+        assert!(close(prev, 100.0, 1e-9));
     }
 }
