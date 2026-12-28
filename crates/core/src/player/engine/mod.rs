@@ -657,7 +657,7 @@ impl Engine {
             }
             Cmd::Repeat(r) => {
                 if r != self.q.repeat {
-                    self.q.repeat = r;
+                    self.q.set_repeat(r);
                     self.publish_queue();
                 }
             }

@@ -360,6 +360,19 @@ fn pause_releases_the_playback_stream() {
 }
 
 #[test]
+fn wave_rejects_list_repeat() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.cmd(Cmd::Repeat(Repeat::All));
+    assert_eq!(e.q.repeat, Repeat::Off);
+    e.set_source(Source::List { kind: crate::player::ListKind::Album, id: "1".into(), title: String::new() });
+    e.cmd(Cmd::Repeat(Repeat::All));
+    assert_eq!(e.q.repeat, Repeat::All);
+    e.set_source(Source::Seed { station: "artist:5".into(), header: String::new(), title: String::new() });
+    e.cmd(Cmd::Repeat(Repeat::All));
+    assert_eq!(e.q.repeat, Repeat::Off);
+}
+
+#[test]
 fn wave_drops_list_repeat_and_keeps_track_repeat() {
     let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     engine.q.repeat = Repeat::All;

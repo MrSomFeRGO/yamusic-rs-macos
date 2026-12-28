@@ -67,6 +67,10 @@ impl QueueState {
         self.source = src;
     }
 
+    pub(super) fn set_repeat(&mut self, repeat: Repeat) {
+        self.repeat = if self.source.station().is_some() && repeat == Repeat::All { Repeat::Off } else { repeat };
+    }
+
     pub fn is_wave(&self) -> bool {
         self.list.is_none() && self.source.station().is_some()
     }

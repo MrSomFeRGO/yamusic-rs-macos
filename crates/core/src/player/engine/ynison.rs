@@ -223,7 +223,7 @@ impl Engine {
         let queue_changed = change != Change::Status;
         let same_queue = queue_changed && !self.ynison.remote_pending && self.ynison_now().is_some_and(|now| now.same_queue(&p));
         if same_queue {
-            self.q.repeat = p.repeat;
+            self.q.set_repeat(p.repeat);
             if change == Change::Queue {
                 return;
             }

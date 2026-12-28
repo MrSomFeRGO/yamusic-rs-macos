@@ -239,9 +239,9 @@ impl Engine {
         self.clear_queue();
         self.q.reset();
         self.ynison.last_playback = None;
-        self.q.repeat = r.repeat;
         self.q.shuffle = r.order.is_some();
         self.set_source(r.source);
+        self.q.set_repeat(r.repeat);
         self.resume_at = Some((track.id.clone(), r.position));
         self.ynison.remote_load = Some(self.gen + 1);
         if self.q.is_wave() {
