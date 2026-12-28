@@ -1,7 +1,7 @@
 // Строки: трек, заголовок блока, вкладка, позиция чарта.
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, Cover, ArtistLinks, ExplicitMark, Label } from "widgets.slint";
+import { Icons, Icon, Cover, ArtistLinks, ExplicitMark, Label, Reveal } from "widgets.slint";
 import { App } from "state.slint";
 import { TrackItem, ChartRow } from "models.slint";
 
@@ -72,10 +72,10 @@ export component TrackRow inherits TouchArea {
     callback remove();
     height: 56px;
     in property <bool> hot: root.has-hover;
-    property <float> hover-progress: hot ? 1 : 0;
-    animate hover-progress { duration: App.motion ? Theme.duration-transition : 0ms; easing: ease; }
-    property <float> emphasis: current || hot ? 1 : 0;
-    animate emphasis { duration: App.motion ? Theme.duration-transition : 0ms; easing: ease; }
+    hover-reveal := Reveal { on: root.hot; key: root.item.id; }
+    property <float> hover-progress: hover-reveal.k;
+    emphasis-reveal := Reveal { on: root.current || root.hot; key: root.item.id; }
+    property <float> emphasis: emphasis-reveal.k;
     in property <color> background: Theme.surface-color-primary-enabled-list;
     mouse-cursor: MouseCursor.pointer;
     clicked => { root.play(); }

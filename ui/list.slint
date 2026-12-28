@@ -159,8 +159,13 @@ component ListContent inherits TouchArea {
             : rows-y + (App.tracks.length + disk-rows) * row-h + (album && App.list-label != "" ? 80px : 32px);
         // Заголовки дисков выше первого видимого трека сдвигают его вниз: берём с запасом на их
         // число и рисуем на столько же строк больше.
-        property <int> first: max(0, floor((-self.content-y - rows-y) / row-h) - disk-rows);
-        property <int> shown-rows: about ? 0 : min(App.tracks.length - first, ceil(self.height / row-h) + 2 + disk-rows);
+        property <int> slots: about ? 0 : min(App.tracks.length, ceil(self.height / row-h) + 2 + disk-rows);
+        property <int> first-now: max(0, min(App.tracks.length - slots, floor((-self.content-y - rows-y) / row-h) - disk-rows));
+        // Меняется раз в строку: от него зависит вся вёрстка строк, иначе она считалась бы заново
+        // на каждом шаге прокрутки.
+        property <int> first;
+        init => { self.first = self.first-now; }
+        changed first-now => { self.first = self.first-now; }
 
         Rectangle {
             y: 0;
@@ -661,8 +666,10 @@ component ListContent inherits TouchArea {
             color: Theme.controls-color-primary-text-enabled-variant;
         }
 
-        for k in max(0, shown-rows): Rectangle {
-            property <int> idx: flick.first + k;
+        // Строка держит свой трек, пока он на экране, и берёт новый, уйдя за край: подсветка едет
+        // вместе с треком.
+        for k in flick.slots: Rectangle {
+            property <int> idx: k + ceil((flick.first - k) / flick.slots) * flick.slots;
             property <string> track-id: App.tracks[idx].id;
             property <int> slot: idx + App.tracks[idx].shift;
             x: row-x;
