@@ -32,6 +32,50 @@ struct RenderState {
     transform: i_slint_core::lengths::ItemTransform,
 }
 
+/// The corners a rounded clip cuts off, as they were before its content was drawn.
+struct CutCorners {
+    /// The clip ends together with this level of the state stack.
+    level: usize,
+    /// The clip and the part of it that can be drawn to, in pixels of the top layer.
+    rect: skia_safe::IRect,
+    visible: skia_safe::IRect,
+    radius: f32,
+    before: Vec<u8>,
+}
+
+impl CutCorners {
+    /// Calls `f` for the runs of pixels on and beyond the rounded edge: their place in the pixels
+    /// of the layer and how much of them the clip covers, from 0 to 256.
+    fn runs(&self, row_bytes: usize, mut f: impl FnMut(core::ops::Range<usize>, i32)) {
+        let Self { rect, visible, radius, .. } = self;
+        for y in rect.top.max(visible.top)..rect.bottom.min(visible.bottom) {
+            // Distances between the centers of the pixel and of the corner's circle.
+            let dy = radius - 0.5 - (y - rect.top).min(rect.bottom - 1 - y) as f32;
+            if dy <= 0. {
+                continue;
+            }
+            let dx = |distance: f32| (distance * distance - dy * dy).max(0.).sqrt();
+            let mut run = |from: i32, to: i32, coverage: i32| {
+                for (from, to) in
+                    [(rect.left + from, rect.left + to), (rect.right - to, rect.right - from)]
+                {
+                    let (from, to) = (from.max(visible.left), to.min(visible.right));
+                    if from < to {
+                        let at = |x: i32| y as usize * row_bytes + x as usize * 4;
+                        f(at(from)..at(to), coverage);
+                    }
+                }
+            };
+            let edge = ((radius - 0.5 - dx(radius + 0.5)).floor() as i32 + 1).max(0);
+            run(0, edge, 0);
+            for column in edge..(radius - 0.5 - dx(radius - 0.5)).ceil() as i32 {
+                let distance = (radius - 0.5 - column as f32).hypot(dy);
+                run(column, column + 1, ((radius + 0.5 - distance) * 256.) as i32);
+            }
+        }
+    }
+}
+
 pub struct SkiaItemRenderer<'a> {
     pub canvas: &'a skia_safe::Canvas,
     pub scale_factor: ScaleFactor,
@@ -39,6 +83,7 @@ pub struct SkiaItemRenderer<'a> {
     surface: Option<&'a dyn crate::Surface>,
     state_stack: Vec<RenderState>,
     current_state: RenderState,
+    cut_corners: Vec<CutCorners>,
     image_cache: &'a ItemCache<Option<skia_safe::Image>>,
     layer_cache: &'a ItemCache<Option<(PhysicalPoint, skia_safe::Image)>>,
     path_cache: &'a ItemCache<Option<(Vector2D<f32, PhysicalPx>, skia_safe::Path)>>,
@@ -73,6 +118,7 @@ impl<'a> SkiaItemRenderer<'a> {
                 alpha: 1.0,
                 transform: i_slint_core::lengths::ItemTransform::identity(),
             },
+            cut_corners: Vec::new(),
             image_cache,
             layer_cache,
             path_cache,
@@ -589,6 +635,36 @@ impl<'a> SkiaItemRenderer<'a> {
         RenderingResult::ContinueRenderingWithoutChildren
     }
 
+    /// Inside an anti-aliased clip Skia's software rasterizer blends everything row by row, several
+    /// times slower than in a plain rectangle. With access to the pixels, clip to the rectangle and
+    /// put its corners back in `restore_state`. Returns false when that's not possible.
+    fn clip_with_corners(&mut self, shape: &skia_safe::RRect) -> bool {
+        let radii = shape.radii_ref();
+        let Some(origin) = self.translation_origin() else { return false };
+        let Some(layer) = self.canvas.access_top_layer_pixels() else { return false };
+        if layer.info.bytes_per_pixel() != 4 || radii.iter().any(|radius| *radius != radii[0]) {
+            return false;
+        }
+        // The same whole pixels an image inside of the clip is aligned to.
+        let aligned = skia_safe::Point::new(origin.x.round(), origin.y.round());
+        self.canvas.clip_rect(shape.rect().with_offset(aligned - origin), None, false);
+        let Some(visible) = self.canvas.device_clip_bounds() else { return true };
+        if radii[0].x > 0. {
+            let mut corners = CutCorners {
+                level: self.state_stack.len(),
+                rect: shape.rect().with_offset(aligned).round().with_offset(-layer.origin),
+                visible: visible.with_offset(-layer.origin),
+                radius: radii[0].x,
+                before: Vec::new(),
+            };
+            let mut before = Vec::new();
+            corners.runs(layer.row_bytes, |run, _| before.extend_from_slice(&layer.pixels[run]));
+            corners.before = before;
+            self.cut_corners.push(corners);
+        }
+        true
+    }
+
     // Snap the alignment anchor; the caller restores the canvas when this returns true.
     fn save_canvas_and_pixel_align_origin(&self, anchor: PhysicalPoint) -> bool {
         let local_to_device = self.canvas.local_to_device_as_3x3();
@@ -956,7 +1032,12 @@ impl ItemRenderer for SkiaItemRenderer<'_> {
             return;
         };
         self.canvas.save();
-        self.combine_clip(LogicalRect::from_size(size), backdrop_blur.logical_border_radius());
+        let radius = backdrop_blur.logical_border_radius() * self.scale_factor;
+        self.canvas.clip_rrect(
+            to_skia_rrect(&PhysicalRect::from_size(size * self.scale_factor), &radius),
+            None,
+            true,
+        );
         let paint = Self::backdrop_layer_paint(self.current_state.alpha);
         let layer = skia_safe::canvas::SaveLayerRec::default()
             .bounds(&bounds)
@@ -970,7 +1051,9 @@ impl ItemRenderer for SkiaItemRenderer<'_> {
     fn combine_clip(&mut self, rect: LogicalRect, radius: LogicalBorderRadius) -> bool {
         let rounded_rect =
             to_skia_rrect(&(rect * self.scale_factor), &(radius * self.scale_factor));
-        self.canvas.clip_rrect(rounded_rect, None, true);
+        if !self.clip_with_corners(&rounded_rect) {
+            self.canvas.clip_rrect(rounded_rect, None, true);
+        }
         self.canvas.local_clip_bounds().is_some()
     }
 
@@ -1009,6 +1092,18 @@ impl ItemRenderer for SkiaItemRenderer<'_> {
     }
 
     fn restore_state(&mut self) {
+        let level = self.state_stack.len();
+        if let Some(corners) = self.cut_corners.pop_if(|corners| corners.level == level)
+            && let Some(layer) = self.canvas.access_top_layer_pixels()
+        {
+            let mut before = corners.before.iter();
+            corners.runs(layer.row_bytes, |run, coverage| {
+                for (now, before) in layer.pixels[run].iter_mut().zip(&mut before) {
+                    let before = *before as i32;
+                    *now = (before + (((*now as i32 - before) * coverage) >> 8)) as u8;
+                }
+            });
+        }
         self.current_state = self.state_stack.pop().unwrap();
         self.canvas.restore();
     }
