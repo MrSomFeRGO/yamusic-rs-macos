@@ -27,6 +27,8 @@ export component VolumePopup inherits Rectangle {
     property <length> rail-w: 8px;
     property <brush> thumb-color: glass ? #e6e6e6 : Theme.controls-color-primary-default-enabled;
     property <float> v: max(0, min(1, App.volume));
+    property <length> thumb: 16px;
+    property <float> pointed: max(0, min(1, 1 - (ta.mouse-y - rail-y - thumb / 2) / (rail-h - thumb)));
 
     Rectangle {
         x: (parent.width - rail-w) / 2;
@@ -47,10 +49,10 @@ export component VolumePopup inherits Rectangle {
     }
     if root.hovered: Rectangle {
         x: (parent.width - self.width) / 2;
-        y: rail-y + rail-h * (1 - v) - self.height / 2;
-        width: 16px;
-        height: 16px;
-        border-radius: 8px;
+        y: rail-y + (rail-h - thumb) * (1 - v);
+        width: thumb;
+        height: thumb;
+        border-radius: thumb / 2;
         background: root.thumb-color;
     }
     ta := TouchArea {
@@ -58,12 +60,12 @@ export component VolumePopup inherits Rectangle {
         mouse-cursor: MouseCursor.pointer;
         pointer-event(e) => {
             if e.kind == PointerEventKind.down {
-                App.set-volume(max(0, min(1, 1 - (self.mouse-y - root.rail-y) / root.rail-h)));
+                App.set-volume(root.pointed);
             }
         }
         moved => {
             if self.pressed {
-                App.set-volume(max(0, min(1, 1 - (self.mouse-y - root.rail-y) / root.rail-h)));
+                App.set-volume(root.pointed);
             }
         }
         scroll-event(e) => {

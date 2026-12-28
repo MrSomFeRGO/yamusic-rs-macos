@@ -238,7 +238,8 @@ export component PlayerBar inherits Rectangle {
 
     if rail-alpha > 0: Rectangle {
         opacity: root.rail-alpha;
-        x: root.width * shown - self.width / 2;
+        // Середина — на краю закраски, но за концы полосы бегунок не выходит.
+        x: max(0px, min(root.width - self.width, root.width * root.shown - self.width / 2));
         y: 2px - self.height / 2;
         width: 12px;
         height: self.width;
@@ -356,10 +357,11 @@ export component MiniPlayer inherits Rectangle {
             height: 24px;
             visible: ta.has-hover || vol-ta.pressed;
             property <float> v: max(0, min(1, App.volume));
+            property <float> pointed: max(0, min(1, (vol-ta.mouse-x - 5px) / (self.width - 10px)));
             Rectangle { y: 10px; height: 4px; border-radius: 2px; background: #ffffff33; }
             Rectangle { x: 0; y: 10px; width: parent.width * v; height: 4px; border-radius: 2px; background: #ffffffcc; }
             Rectangle {
-                x: parent.width * v - 5px;
+                x: (parent.width - self.width) * v;
                 y: 7px;
                 width: 10px;
                 height: 10px;
@@ -370,12 +372,12 @@ export component MiniPlayer inherits Rectangle {
                 mouse-cursor: MouseCursor.pointer;
                 pointer-event(e) => {
                     if e.kind == PointerEventKind.down {
-                        App.set-volume(max(0, min(1, self.mouse-x / self.width)));
+                        App.set-volume(parent.pointed);
                     }
                 }
                 moved => {
                     if self.pressed {
-                        App.set-volume(max(0, min(1, self.mouse-x / self.width)));
+                        App.set-volume(parent.pointed);
                     }
                 }
             }
