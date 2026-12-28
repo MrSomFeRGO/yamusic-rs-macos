@@ -131,6 +131,7 @@ export component HistoryPage inherits Rectangle {
                 x: root.row-x;
                 width: parent.width - root.row-x - 33px;
                 item: r.item;
+                current: idx == App.hist-current;
                 block: "history";
                 index: idx;
                 play => { App.hist-play(idx); }
@@ -140,6 +141,7 @@ export component HistoryPage inherits Rectangle {
                 x: root.row-x;
                 width: parent.width - root.row-x - 33px;
                 item: r.item;
+                current: idx == App.hist-current;
                 pos: r.pos;
                 block: "history";
                 index: idx;

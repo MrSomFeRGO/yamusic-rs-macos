@@ -51,6 +51,18 @@ component DownloadMark inherits Rectangle {
     }
 }
 
+// Жёлтый пульсирующий кружок играющего трека (`PlayingAnimation` оригинала).
+component PlayingPulse inherits Rectangle {
+    property <float> k: App.motion ? (1 + cos(mod(animation-tick() / 700ms, 1) * 360deg)) / 2 : 0;
+    property <length> d: 8px * (1 + 0.6 * k);
+    Rectangle {
+        width: d;
+        height: d;
+        border-radius: self.width / 2;
+        background: Theme.controls-color-primary-default-enabled;
+    }
+}
+
 export component TrackRow inherits TouchArea {
     in property <TrackItem> item;
     in property <bool> current;
@@ -72,6 +84,7 @@ export component TrackRow inherits TouchArea {
     callback remove();
     height: 56px;
     in property <bool> hot: root.has-hover;
+    property <bool> show-pulse: root.current && App.playing && !root.hot;
     hover-reveal := Reveal { on: root.hot; key: root.item.id; }
     property <float> hover-progress: hover-reveal.k;
     emphasis-reveal := Reveal { on: root.current || root.hot; key: root.item.id; }
@@ -106,10 +119,11 @@ export component TrackRow inherits TouchArea {
                     ? "M9 7.875H11.25V16.125H9ZM12.75 7.875H15V16.125H12.75Z"
                     : "M9.75 12V7.875H10.3125C10.3125 7.875 13.125 10.4062 16.5 11.7188V12.2812C13.125 13.5938 10.3125 16.125 10.3125 16.125H9.75Z");
             fill: #fff.transparentize(1 - root.emphasis);
-            visible: root.emphasis > 0;
+            visible: root.emphasis > 0 && !root.show-pulse;
             transform-scale: play-area.has-hover ? 1.05 : 1;
             animate transform-scale { duration: App.motion ? Theme.duration-transition : 0ms; easing: ease; }
         }
+        if root.show-pulse: PlayingPulse { }
         play-area := TouchArea {
             width: 24px; height: 24px;
             mouse-cursor: MouseCursor.pointer;
@@ -354,10 +368,16 @@ export component AlbumTrackRow inherits Rectangle {
     height: 56px;
     border-radius: Theme.radius-size-m;
     in property <bool> hot: ta.has-hover || like-ta.has-hover || more-ta.has-hover || title.has-hover || version-hover;
+    property <bool> show-pulse: root.current && App.playing && !root.hot;
     property <bool> version-hover;
     background: current || hot ? Theme.controls-color-secondary-default-disabled : transparent;
     ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.play(); } }
-    if hot || current: Icon {
+    if root.show-pulse: PlayingPulse {
+        x: 8px;
+        width: 28px;
+        height: 28px;
+    }
+    if (hot || current) && !root.show-pulse: Icon {
         x: 8px;
         source: current && App.playing ? Icons.pause-filled-xs : Icons.play-filled-xs;
         size: 28px;

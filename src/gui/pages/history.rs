@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use slint::{ComponentHandle, ModelRc, VecModel};
 use yamusic_core::api::Track;
-use yamusic_core::api::history::{Day, Kind};
+use yamusic_core::api::history::{Day, Group, Kind};
 use yamusic_core::data::net_store::Data;
 use yamusic_core::player::{Cmd, ListKind, Source};
 
@@ -45,6 +45,36 @@ fn days(data: &Data) -> &[Day] {
         Data::History(d) => d,
         _ => &[],
     }
+}
+
+fn group_matches(g: &Group, source: &Source, uid: &str) -> bool {
+    match (g.kind, source) {
+        (Kind::Album, Source::List { kind: ListKind::Album, id, .. }) => g.target.strip_prefix("album:") == Some(id.as_str()),
+        (Kind::Playlist, Source::List { kind: ListKind::Playlist, id, .. }) => g.target.strip_prefix("playlist:") == Some(id.as_str()),
+        (Kind::Playlist, Source::List { kind: ListKind::Likes, .. }) => !uid.is_empty() && g.target == yamusic_core::api::target::playlist(uid, 3),
+        (Kind::Artist, Source::List { kind: ListKind::Artist, id, .. }) => g.target.strip_prefix("artist:") == Some(id.as_str()),
+        (Kind::Wave, Source::Wave) => g.target == yamusic_core::api::WAVE,
+        (Kind::Wave, Source::Seed { station, .. }) => g.target == *station,
+        (_, Source::List { kind: ListKind::Tracks, id, title }) if id == "history" => !matches!(g.kind, Kind::Album | Kind::Playlist) && g.title == *title,
+        _ => false,
+    }
+}
+
+fn find_current(days: &[Day], rows: &[Row], source: &Source, track_id: &str, uid: &str) -> Option<usize> {
+    let mut fallback = None;
+    for (i, row) in rows.iter().enumerate() {
+        let Row::Track(d, g, t) = *row else { continue };
+        let Some(group) = days.get(d).and_then(|day| day.groups.get(g)) else { continue };
+        let Some(track) = group.tracks.get(t) else { continue };
+        if track.id != track_id {
+            continue;
+        }
+        if group_matches(group, source, uid) {
+            return Some(i);
+        }
+        fallback.get_or_insert(i);
+    }
+    fallback
 }
 
 impl Ctx {
@@ -149,12 +179,33 @@ impl Ctx {
         app.set_hist_tabs(ModelRc::from(Rc::new(VecModel::from(tab_titles))));
         app.set_hist_height(y + 40.0);
         self.hist_window();
+        self.update_history_current();
+    }
+
+    pub(in crate::gui) fn update_history_current(&self) {
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        let cur = if self.st.borrow().started {
+            let s = self.player.state();
+            let uid = self.st.borrow().uid.clone();
+            s.track.as_ref().and_then(|t| {
+                HS.with(|h| {
+                    let h = h.borrow();
+                    let data = h.shown.as_ref()?;
+                    find_current(days(data), &h.rows, &s.source, &t.id, &uid)
+                })
+            })
+        } else {
+            None
+        };
+        app.set_hist_current(cur.map(|i| i as i32).unwrap_or(-1));
     }
 
     pub(in crate::gui) fn release_history(&self) {
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_hist_count(0);
+        app.set_hist_current(-1);
         app.set_hist_rows(ModelRc::default());
         app.set_hist_tabs(ModelRc::default());
         HS.with(|h| {
@@ -195,6 +246,10 @@ impl Ctx {
     }
 
     fn hist_play(self: &Rc<Self>, i: usize) {
+        if self.ui().global::<App>().get_hist_current() == i as i32 {
+            self.player.send(Cmd::PlayPause);
+            return;
+        }
         let Some((data, Row::Track(d, g, t))) = self.hist_row(i) else { return };
         let g = &days(&data)[d].groups[g];
         // В группе только прослушанные треки, а играть, как в оригинале, весь альбом или плейлист.
@@ -236,4 +291,49 @@ pub(super) fn register(app: &App) {
     app.on_hist_play(|i| with_ctx(|c| c.hist_play(i.max(0) as usize)));
     app.on_hist_like(|i| with_ctx(|c| c.hist_like(i.max(0) as usize)));
     app.on_hist_open(|i| with_ctx(|c| c.hist_open(i.max(0) as usize)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: &str) -> Track {
+        yamusic_core::api::parse_track(&serde_json::json!({ "id": id, "title": id })).unwrap()
+    }
+
+    fn group(kind: Kind, target: &str, title: &str, ids: &[&str]) -> Group {
+        Group { kind, target: target.into(), title: title.into(), subtitle: String::new(), cover: None, bg: None, tracks: ids.iter().map(|id| track(id)).collect() }
+    }
+
+    #[test]
+    fn current_prefers_matching_source_and_falls_back_to_first() {
+        let days = vec![Day {
+            date: "2026-04-01".into(),
+            groups: vec![
+                group(Kind::Wave, yamusic_core::api::WAVE, "Моя волна", &["t1", "t2"]),
+                group(Kind::Album, "album:42", "Альбом", &["t1"]),
+                group(Kind::Playlist, "playlist:7:3", "Мне нравится", &["t1"]),
+                group(Kind::Playlist, "playlist:7:10", "Мой плейлист", &["t1"]),
+                group(Kind::Artist, "artist:99", "Артист", &["t1"]),
+                group(Kind::Other, "", "", &["t1"]),
+            ],
+        }];
+        let rows = vec![
+            Row::Day,
+            Row::Group(0, 0), Row::Track(0, 0, 0), Row::Track(0, 0, 1),
+            Row::Group(0, 1), Row::Track(0, 1, 0),
+            Row::Group(0, 2), Row::Track(0, 2, 0),
+            Row::Group(0, 3), Row::Track(0, 3, 0),
+            Row::Group(0, 4), Row::Track(0, 4, 0),
+            Row::Track(0, 5, 0),
+        ];
+        assert_eq!(find_current(&days, &rows, &Source::Wave, "t1", "7"), Some(2));
+        assert_eq!(find_current(&days, &rows, &Source::List { kind: ListKind::Album, id: "42".into(), title: String::new() }, "t1", "7"), Some(5));
+        assert_eq!(find_current(&days, &rows, &Source::List { kind: ListKind::Likes, id: "likes".into(), title: String::new() }, "t1", "7"), Some(7));
+        assert_eq!(find_current(&days, &rows, &Source::List { kind: ListKind::Playlist, id: "7:10".into(), title: String::new() }, "t1", "7"), Some(9));
+        assert_eq!(find_current(&days, &rows, &Source::List { kind: ListKind::Artist, id: "99".into(), title: String::new() }, "t1", "7"), Some(11));
+        assert_eq!(find_current(&days, &rows, &Source::List { kind: ListKind::Tracks, id: "history".into(), title: String::new() }, "t1", "7"), Some(12));
+        assert_eq!(find_current(&days, &rows, &Source::List { kind: ListKind::Album, id: "999".into(), title: String::new() }, "t1", "7"), Some(2));
+        assert_eq!(find_current(&days, &rows, &Source::Wave, "missing", "7"), None);
+    }
 }

@@ -238,6 +238,7 @@ impl Ctx {
             }
             self.update_artist_current();
             self.update_likes_current();
+            self.update_history_current();
             app.set_cover(Image::default());
             if let Some(url) = t.cover_url(self.size_for(96.0)) {
                 let weak = self.ui.clone();
@@ -380,6 +381,7 @@ impl Ctx {
         app.set_list_source(list);
         app.set_ar_source(artist);
         self.update_chart_current();
+        self.update_history_current();
     }
 
     /// Предупредить один раз за сессию, если нет подписки Яндекс Плюс.
