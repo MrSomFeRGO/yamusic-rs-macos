@@ -206,8 +206,7 @@ RS — обычная программа: интерфейс на [Slint](https:
 Если дело в безопасности токена или обновлений, пишите не в issue, а через
 [Report a vulnerability](https://github.com/SpolzerMod/yamusic-rs/security/advisories/new).
 
-Хотите прислать код — всё про сборку и pull request в [CONTRIBUTING.md](CONTRIBUTING.md), задачи
-попроще помечены [good first issue](https://github.com/SpolzerMod/yamusic-rs/labels/good%20first%20issue).
+Pull request не принимаются.
 
 RS бесплатный и без рекламы. Если пригодился, можно поддержать через
 [CloudTips](https://pay.cloudtips.ru/p/befb620d) или просто поставить звезду.
@@ -228,7 +227,6 @@ cargo run-fast
 ```
 
 Нужен Rust 1.95+, на Windows ещё Build Tools с C++, на Linux компилятор C и заголовки библиотек.
-Подробно — в [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - `crates/core` — ядро без интерфейса: API Яндекса, плеер, звук, кэш и настройки;
 - `src/` и `ui/` — окно для Windows и Linux;
