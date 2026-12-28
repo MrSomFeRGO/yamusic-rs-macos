@@ -197,6 +197,14 @@ fn enqueued_list_keeps_its_order() {
 }
 
 #[test]
+fn logout_clears_restored_playback_flag() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.sh().resumed = true;
+    e.cmd(Cmd::Logout);
+    assert!(!e.sh().resumed);
+}
+
+#[test]
 fn closing_while_restored_track_loads_keeps_ynison_position() {
     let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     let track = crate::api::parse_track(&serde_json::json!({"id": 7, "title": "Track", "durationMs": 120000})).unwrap();

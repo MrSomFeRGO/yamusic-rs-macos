@@ -228,6 +228,7 @@ impl Engine {
         self.current_buf = None;
         let mut s = self.sh();
         s.track = None;
+        s.resumed = false;
         s.source = Source::Wave;
         s.loading = false;
     }
