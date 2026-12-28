@@ -168,12 +168,14 @@ component EdgeSwipeGuard inherits Window {
     // Зоны системных жестов: «назад» у боковых кромок, «домой» снизу. Жест
     // «назад» начинают не у самой кромки, поэтому боковые полосы шире системных (#123).
     property <length> edge: 48px;
+    property <length> bottom-edge: max(48px, root.safe-area-insets.bottom);
     SwipeGestureHandler {
         width: root.width;
         height: root.height;
-        handle-swipe-left: self.pressed-position.x > root.width - root.edge;
-        handle-swipe-right: self.pressed-position.x < root.edge;
-        handle-swipe-up: self.pressed-position.y > root.height - max(24px, root.safe-area-insets.bottom);
+        property <bool> in-bottom: self.pressed-position.y > root.height - root.bottom-edge;
+        handle-swipe-left: self.pressed-position.x > root.width - root.edge || self.in-bottom;
+        handle-swipe-right: self.pressed-position.x < root.edge || self.in-bottom;
+        handle-swipe-up: self.in-bottom;
         @children
     }
 }
@@ -712,6 +714,7 @@ export component App inherits EdgeSwipeGuard {
         player := Player {
             width: root.width;
             height: root.height;
+            bottom-inset: root.safe-area-insets.bottom;
             dragging: player-swipe.swiping;
             drag: player-swipe.swiping ? max(0px, player-swipe.current-position.y - player-swipe.pressed-position.y) : 0px;
             open-menu => { menu.open = true; }

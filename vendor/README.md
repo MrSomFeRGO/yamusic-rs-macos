@@ -19,6 +19,8 @@
 
 В `i-slint-core` (`items/input_items.rs` и `input.rs`) `SwipeGestureHandler` больше не задерживает `Pressed` на 100 мс, когда ни одно направление свайпа в точке касания не включено, и сразу передаёт жест дочернему `Flickable`/`ListView`, если палец движется в необрабатываемом направлении: иначе быстрый слайд на Android съедался и скролл работал только после паузы.
 
+Там же в `input.rs` отмена одиночного касания (`TouchPhase::Cancelled`, на Android это системный `ACTION_CANCEL`) больше не испускает `MouseEvent::Released` перед `MouseEvent::Exit`, а `MouseEvent::Exit` сбрасывает отложенный `Pressed` вместо его повтора по таймеру: системный жест не превращается в клик под пальцем.
+
 При обновлении Slint: скачать новые `i-slint-core`, `i-slint-compiler` и `i-slint-renderer-skia`, положить сюда и применить патч из этой папки:
 
 ```sh

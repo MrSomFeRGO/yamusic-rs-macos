@@ -1834,6 +1834,7 @@ pub fn process_mouse_input(
         .is_none_or(|((accepting_item, _), delaying_item)| accepting_item != delaying_item);
     let delaying_item_still_undecided = is_move && !result.grabbed;
     if mouse_input_state.delayed.is_some()
+        && !matches!(mouse_event, MouseEvent::Exit)
         && !moved_outside_delaying_item
         && (!accepted || accepted_by_other_item || delaying_item_still_undecided)
     {
@@ -2673,13 +2674,15 @@ impl TouchState {
             GestureRecognitionState::Idle => {
                 if self.primary_touch_id == Some(id) {
                     self.primary_touch_id = None;
-                    events.push(MouseEvent::Released {
-                        position,
-                        button: PointerEventButton::Left,
-                        click_count: 0,
-                        touch_finger_id: id + 1,
-                        event_time: None,
-                    });
+                    if !is_cancelled {
+                        events.push(MouseEvent::Released {
+                            position,
+                            button: PointerEventButton::Left,
+                            click_count: 0,
+                            touch_finger_id: id + 1,
+                            event_time: None,
+                        });
+                    }
                     events.push(MouseEvent::Exit);
                 }
             }
@@ -2956,7 +2959,7 @@ mod touch_tests {
 
         let evs =
             state.process(1, pt(100.0, 200.0), TouchPhase::Cancelled, None, Default::default());
-        assert_eq!(classify(&evs), vec![Ev::Released(100.0, 200.0), Ev::Exit]);
+        assert_eq!(classify(&evs), vec![Ev::Exit]);
     }
 
     #[test]
