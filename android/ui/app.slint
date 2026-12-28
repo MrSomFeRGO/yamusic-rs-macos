@@ -190,6 +190,7 @@ export component App inherits EdgeSwipeGuard {
     // Лёжа на планшете заголовок волны в левой колонке, и пятно встаёт над ним, а не посреди экрана.
     // Пятно движется только на экране волны: под страницами и плеером его не видно.
     out property <bool> wave-moving: Prof.wave-motion && root.logged-in && !Pages.shown && !player.open;
+    out property <bool> wave-visible: !root.logged-in || (!Pages.shown && !player.open);
     // Светлый фон под системными панелями только у страниц: волна, плеер и вход тёмные.
     out property <bool> light-bars: !T.dark && root.logged-in && Pages.shown && !player.open && !Pages.viewer-open;
     callback light-bars-changed(bool);
