@@ -160,6 +160,65 @@ export component MenuRow inherits Rectangle {
     }
 }
 
+// Компактная полоса прокрутки для подменю, без захвата фокуса и памяти страницы.
+component SubmenuScrollBar inherits Rectangle {
+    in-out property <length> content-y;
+    in property <length> content-height;
+    in property <bool> themed;
+    property <length> range: max(0px, root.content-height - root.height);
+    property <length> thumb-h: max(28px, root.height * min(1, root.height / max(1px, root.content-height)));
+    property <float> value: root.range > 0 ? clamp(-root.content-y / root.range, 0, 1) : 0;
+    visible: root.range > 0;
+    track := TouchArea {
+        enabled: root.range > 0;
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down && root.height > root.thumb-h {
+                root.content-y = -root.range * clamp((self.mouse-y - root.thumb-h / 2) / (root.height - root.thumb-h), 0, 1);
+            }
+        }
+        scroll-event(e) => {
+            root.content-y = clamp(root.content-y + e.delta-y, -root.range, 0px);
+            accept
+        }
+    }
+    thumb := TouchArea {
+        x: 0;
+        y: (root.height - root.thumb-h) * root.value;
+        width: parent.width;
+        height: root.thumb-h;
+        enabled: root.range > 0;
+        mouse-cursor: MouseCursor.pointer;
+        property <length> grab-y;
+        property <float> grab-value;
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                self.grab-y = self.absolute-position.y + self.mouse-y;
+                self.grab-value = root.value;
+            }
+        }
+        moved => {
+            if self.pressed && root.height > root.thumb-h {
+                root.content-y = -root.range * clamp(self.grab-value
+                    + (self.absolute-position.y + self.mouse-y - self.grab-y) / (root.height - root.thumb-h), 0, 1);
+            }
+        }
+        scroll-event(e) => {
+            root.content-y = clamp(root.content-y + e.delta-y, -root.range, 0px);
+            accept
+        }
+        Rectangle {
+            x: 3px;
+            width: 4px;
+            height: parent.height;
+            border-radius: 2px;
+            background: !root.themed || Theme.dark
+                ? (thumb.pressed ? #ffffff8c : thumb.has-hover ? #ffffff66 : #ffffff40)
+                : (thumb.pressed ? #00000073 : thumb.has-hover ? #00000052 : #00000033);
+            animate background { duration: App.motion ? 120ms : 0ms; }
+        }
+    }
+}
+
 // Меню трека: тёмная плашка с размытием, пункты 36 px, подменю справа.
 export component TrackMenu inherits Rectangle {
     property <length> w: App.menu-width;
@@ -187,6 +246,7 @@ export component TrackMenu inherits Rectangle {
         }
         scroll-event(e) => {
             App.menu-open = false;
+            App.submenu-open = -1;
             accept
         }
     }
@@ -201,7 +261,7 @@ export component TrackMenu inherits Rectangle {
         drop-shadow-blur: 20px;
         drop-shadow-offset-y: 1px;
         drop-shadow-color: shadow;
-        TouchArea { }
+        TouchArea { scroll-event(e) => { accept } }
         for m in App.menu-items: Rectangle {
             visible: m.divider;
             x: 8px + Theme.spacer-size-s;
@@ -250,7 +310,7 @@ export component TrackMenu inherits Rectangle {
         drop-shadow-blur: 20px;
         drop-shadow-offset-y: 1px;
         drop-shadow-color: shadow;
-        TouchArea { }
+        TouchArea { scroll-event(e) => { accept } }
         // «Поделиться»: ссылка или код для вставки на сайт.
         if share: MenuRow {
             x: 8px;
@@ -271,55 +331,95 @@ export component TrackMenu inherits Rectangle {
             clicked => { root.pick(root.sid + "-html"); }
         }
         // «Перейти к исполнителям»: исполнители трека, клик открывает страницу.
-        if artists: Flickable {
-            mouse-drag-pan-enabled: false;
+        if artists: Rectangle {
             x: 8px;
             y: 8px;
             width: parent.width - 16px;
             height: parent.height - 16px;
-            content-height: App.menu-artists.length * 36px;
-            for a[i] in App.menu-artists: MenuRow {
-                y: i * 36px;
-                width: parent.width;
-                text: a;
-                has-icon: false;
-                has-avatar: true;
-                avatar: App.menu-artist-covers[i];
+            property <bool> overflow: ar-flick.content-height > ar-flick.height;
+            ar-flick := Flickable {
+                x: 0;
+                y: 0;
+                mouse-drag-pan-enabled: false;
+                interactive: true;
+                width: parent.width - (parent.overflow ? 8px : 0px);
+                height: parent.height;
+                content-width: self.width;
+                content-height: App.menu-artists.length * 36px;
+                property <int> sub: App.submenu-open;
+                changed sub => { self.content-y = 0px; }
+                for a[i] in App.menu-artists: MenuRow {
+                    y: i * 36px;
+                    width: parent.width;
+                    text: a;
+                    has-icon: false;
+                    has-avatar: true;
+                    avatar: App.menu-artist-covers[i];
+                    themed: App.menu-themed;
+                    clicked => { root.pick("go-artist:" + i); }
+                }
+            }
+            SubmenuScrollBar {
+                x: parent.width - 6px;
+                y: 0;
+                width: 10px;
+                height: parent.height;
+                content-y <=> ar-flick.content-y;
+                content-height: ar-flick.content-height;
                 themed: App.menu-themed;
-                clicked => { root.pick("go-artist:" + i); }
             }
         }
-        if !share && !artists: Flickable {
-            mouse-drag-pan-enabled: false;
+        if !share && !artists: Rectangle {
             x: 8px;
             y: 8px;
             width: parent.width - 16px;
             height: parent.height - 16px;
-            content-height: (App.menu-playlists.length + 1) * 36px;
-            MenuRow {
+            property <bool> overflow: pl-flick.content-height > pl-flick.height;
+            pl-flick := Flickable {
+                x: 0;
                 y: 0;
-                width: parent.width;
-                text: T.t("Создать плейлист");
-                icon: Icons.m-add;
-                themed: App.menu-themed;
-                clicked => {
-                    App.menu-open = false;
-                    App.submenu-open = -1;
-                    App.menu-new-playlist();
+                mouse-drag-pan-enabled: false;
+                interactive: true;
+                width: parent.width - (parent.overflow ? 8px : 0px);
+                height: parent.height;
+                content-width: self.width;
+                content-height: (App.menu-playlists.length + 1) * 36px;
+                property <int> sub: App.submenu-open;
+                changed sub => { self.content-y = 0px; }
+                MenuRow {
+                    y: 0;
+                    width: parent.width;
+                    text: T.t("Создать плейлист");
+                    icon: Icons.m-add;
+                    themed: App.menu-themed;
+                    clicked => {
+                        App.menu-open = false;
+                        App.submenu-open = -1;
+                        App.menu-new-playlist();
+                    }
+                }
+                for p[i] in App.menu-playlists: MenuRow {
+                    y: (i + 1) * 36px;
+                    width: parent.width;
+                    text: p;
+                    has-icon: false;
+                    checked: App.menu-playlist-has[i];
+                    themed: App.menu-themed;
+                    clicked => {
+                        App.menu-open = false;
+                        App.submenu-open = -1;
+                        App.menu-playlist(i);
+                    }
                 }
             }
-            for p[i] in App.menu-playlists: MenuRow {
-                y: (i + 1) * 36px;
-                width: parent.width;
-                text: p;
-                has-icon: false;
-                checked: App.menu-playlist-has[i];
+            SubmenuScrollBar {
+                x: parent.width - 6px;
+                y: 0;
+                width: 10px;
+                height: parent.height;
+                content-y <=> pl-flick.content-y;
+                content-height: pl-flick.content-height;
                 themed: App.menu-themed;
-                clicked => {
-                    App.menu-open = false;
-                    App.submenu-open = -1;
-                    App.menu-playlist(i);
-                }
             }
         }
     }
