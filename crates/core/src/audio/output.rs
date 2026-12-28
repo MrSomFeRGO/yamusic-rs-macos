@@ -330,8 +330,8 @@ pub(crate) fn our_playback_streams() -> Option<usize> {
 #[test]
 fn dropping_the_output_releases_the_device() {
     use rodio::cpal::traits::HostTrait;
-    let Some(dev) = cpal::default_host().default_output_device() else { return };
     let Some(before) = our_playback_streams() else { return };
+    let Some(dev) = cpal::default_host().default_output_device() else { return };
     let Ok(out) = Output::open(&dev) else { return };
     std::thread::sleep(std::time::Duration::from_millis(400));
     let during = our_playback_streams().expect("pw-dump");
