@@ -310,6 +310,7 @@ impl Ctx {
                         _ => 1,
                     },
                     time: listen_time(a.seconds).into(),
+                    target: target::artist(&a.artist.id).into(),
                 })
                 .collect::<Vec<_>>(),
         ));

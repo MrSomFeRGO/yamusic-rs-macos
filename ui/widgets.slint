@@ -346,6 +346,26 @@ export component BarButton inherits Rectangle {
     }
 }
 
+// Плавное появление при наведении: `k` от 0 до 1. Строка или карточка при прокрутке получает
+// другое содержимое, а с ним и `key`: тогда `k` ставится сразу, иначе анимация прежнего
+// доигрывала бы на чужом.
+export component Reveal inherits Rectangle {
+    in property <bool> on;
+    in property <string> key;
+    out property <float> k: on ? 1 : 0;
+    property <string> settled;
+    animate k { enabled: root.settled == root.key; duration: App.motion ? Theme.duration-transition : 0ms; easing: ease; }
+    width: 0px;
+    height: 0px;
+    init => { root.settled = root.key; }
+    changed key => {
+        // Чтение пересчитывает `k`, пока анимация выключена.
+        if root.k >= 0 {
+            root.settled = root.key;
+        }
+    }
+}
+
 // Подсказка поверх всего окна: появляется, если курсор задержался на месте.
 export component TipLayer inherits Rectangle {
     property <string> pending: App.tip;

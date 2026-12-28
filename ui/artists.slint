@@ -3,7 +3,7 @@
 import { Theme } from "theme.slint";
 import { Icons, Icon, Cover, NavCircle, ScrollBar, Label } from "widgets.slint";
 import { T, App } from "state.slint";
-import { CardItem } from "models.slint";
+import { CardTile, TopArtistArea } from "shelf.slint";
 
 // «Исполнители» из коллекции: топ месяца (карточки от 228) и понравившиеся (от 178).
 export component MyArtistsPage inherits Rectangle {
@@ -102,8 +102,8 @@ export component MyArtistsPage inherits Rectangle {
                 font-weight: 500;
                 color: Theme.controls-color-primary-text-enabled;
             }
-            TouchArea {
-                mouse-cursor: MouseCursor.pointer;
+            TopArtistArea {
+                item: a;
                 clicked => { App.open-top-artist(i); }
             }
         }
@@ -124,34 +124,13 @@ export component MyArtistsPage inherits Rectangle {
         property <int> row-now: max(0, floor((-self.content-y - liked-y - 80px) / row-h));
         property <int> first: 0;
         changed row-now => { self.first = self.row-now; }
-        for k in min(App.my-artists.length - flick.first * flick.lc, (ceil(flick.height / flick.row-h) + 1) * flick.lc): Rectangle {
+        for k in min(App.my-artists.length - flick.first * flick.lc, (ceil(flick.height / flick.row-h) + 1) * flick.lc): CardTile {
             property <int> i: flick.first * flick.lc + k;
-            property <CardItem> a: App.my-artists[i];
             x: pad + mod(i, flick.lc) * (flick.ls + 24px);
             y: flick.liked-y + 80px + floor(i / flick.lc) * flick.row-h;
-            width: flick.ls;
-            height: flick.ls + 28px;
-            Cover {
-                y: 0;
-                width: parent.width;
-                height: parent.width;
-                round: true;
-                source: a.cover;
-            }
-            Label {
-                y: parent.width + 9px;
-                width: parent.width;
-                horizontal-alignment: center;
-                text: a.title;
-                overflow: elide;
-                font-size: Theme.font-size-label-s;
-                font-weight: 500;
-                color: Theme.controls-color-primary-text-enabled-variant;
-            }
-            TouchArea {
-                mouse-cursor: MouseCursor.pointer;
-                clicked => { App.open-card("my-artists", i); }
-            }
+            size: flick.ls;
+            item: App.my-artists[i];
+            clicked => { App.open-card("my-artists", i); }
         }
     }
     ScrollBar {

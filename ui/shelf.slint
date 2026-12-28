@@ -1,23 +1,28 @@
 // Карточки и горизонтальные полки с прокруткой стрелками.
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, Cover, Pic, ExplicitMark, CircleButton, CarouselMemory, Label } from "widgets.slint";
+import { Icons, Icon, Cover, Pic, ExplicitMark, CircleButton, CarouselMemory, Label, Reveal } from "widgets.slint";
 import { App } from "state.slint";
-import { CardItem, PlaylistCardAction, PlaylistCardState } from "models.slint";
+import { CardItem, TopArtistItem, PlaylistCardAction, PlaylistCardState } from "models.slint";
 import { BlockHeader } from "rows.slint";
 
 export component PlaylistCardActions inherits Rectangle {
     in property <string> target;
     in property <string> title;
+    // Появление от 0 до 1: верхние кнопки съезжают сверху, нижние поднимаются снизу
+    // (`--sliding-offset` оригинала).
+    in property <float> reveal: 1;
+    property <length> slide: Theme.spacer-size-m * (1 - reveal);
     property <PlaylistCardState> state: App.playlist-card-state(target, App.playlist-card-revision);
     property <brush> ink: Theme.controls-color-secondary-on-default-hovered;
     border-radius: Theme.radius-size-l;
     background: #00000059;
+    opacity: reveal;
 
     CircleButton {
         light: true;
         x: 12px;
-        y: parent.height - self.height - 12px;
+        y: parent.height - self.height - 12px + root.slide;
         diameter: 48px;
         icon: Icons.play-xxs;
         clicked => { App.playlist-card-action(PlaylistCardAction.play, root.target, root.title, 0px, 0px); }
@@ -25,7 +30,7 @@ export component PlaylistCardActions inherits Rectangle {
     CircleButton {
         icon-color: root.ink;
         x: parent.width - self.width - 12px;
-        y: 12px;
+        y: 12px - root.slide;
         diameter: 36px;
         icon-size: 20px;
         icon: root.state.pinned ? Icons.pin-filled-small : Icons.pin-small;
@@ -34,7 +39,7 @@ export component PlaylistCardActions inherits Rectangle {
     if root.state.trailer: CircleButton {
         icon-color: root.ink;
         x: 12px;
-        y: parent.height - self.height - 68px;
+        y: parent.height - self.height - 68px + root.slide;
         diameter: 36px;
         icon-size: 20px;
         icon: Icons.trailer-small;
@@ -43,7 +48,7 @@ export component PlaylistCardActions inherits Rectangle {
     if root.state.can-like: CircleButton {
         icon-color: root.ink;
         x: parent.width - self.width - 12px;
-        y: parent.height - self.height - 12px;
+        y: parent.height - self.height - 12px + root.slide;
         diameter: 36px;
         icon-size: 20px;
         icon: root.state.liked ? Icons.liked-small : Icons.like-small;
@@ -52,7 +57,7 @@ export component PlaylistCardActions inherits Rectangle {
     CircleButton {
         icon-color: root.ink;
         x: parent.width - self.width - (root.state.can-like ? 56px : 12px);
-        y: parent.height - self.height - 12px;
+        y: parent.height - self.height - 12px + root.slide;
         diameter: 36px;
         icon-size: 20px;
         icon: Icons.more-small;
@@ -66,12 +71,14 @@ export component PlaylistCardActions inherits Rectangle {
 // Кнопка игры поверх обложки, когда других действий у карточки нет.
 export component CardPlay inherits Rectangle {
     in property <bool> round;
+    in property <float> reveal: 1;
     callback clicked;
+    opacity: reveal;
     border-radius: round ? self.height / 2 : Theme.radius-size-l;
     background: #00000033;
     Rectangle {
         x: root.round ? (parent.width - 48px) / 2 : 12px;
-        y: parent.height - 48px - 12px;
+        y: parent.height - 48px - 12px + Theme.spacer-size-m * (1 - root.reveal);
         width: 48px;
         height: 48px;
         border-radius: 24px;
@@ -192,16 +199,19 @@ export component CardTile inherits Rectangle {
             color: Theme.controls-color-primary-text-enabled;
         }
     }
+    reveal := Reveal { on: ta.has-hover; key: root.item.title; }
     ta := TouchArea {
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
-        if ta.has-hover && !root.mix && !root.item.round && root.item.playlist-target != "": PlaylistCardActions {
+        if reveal.k > 0 && !root.mix && !root.item.round && root.item.playlist-target != "": PlaylistCardActions {
+            reveal: reveal.k;
             y: 0px;
             height: root.size;
             target: root.item.playlist-target;
             title: root.item.title;
         }
-        if ta.has-hover && !root.mix && (root.item.round || root.item.playlist-target == ""): CardPlay {
+        if reveal.k > 0 && !root.mix && (root.item.round || root.item.playlist-target == ""): CardPlay {
+            reveal: reveal.k;
             y: 0px;
             height: root.size;
             round: root.item.round;
@@ -213,6 +223,20 @@ export component CardTile inherits Rectangle {
                 }
             }
         }
+    }
+}
+
+// Наведение на исполнителя из топа месяца: обложка темнеет, появляется кнопка игры.
+export component TopArtistArea inherits TouchArea {
+    in property <TopArtistItem> item;
+    mouse-cursor: MouseCursor.pointer;
+    reveal := Reveal { on: root.has-hover; key: root.item.name; }
+    if reveal.k > 0: CardPlay {
+        reveal: reveal.k;
+        y: 0px;
+        height: root.width;
+        round: true;
+        clicked => { App.playlist-card-action(PlaylistCardAction.play, root.item.target, root.item.name, 0px, 0px); }
     }
 }
 

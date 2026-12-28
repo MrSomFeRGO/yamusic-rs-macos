@@ -1,11 +1,11 @@
 // Страница «Коллекция».
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, Cover, Shimmer, NavArrows, ScrollBar, Label } from "widgets.slint";
+import { Icons, Icon, Cover, Shimmer, NavArrows, ScrollBar, Label, Reveal } from "widgets.slint";
 import { T, App } from "state.slint";
 import { Page, CardItem, TopArtistItem, VibeRoomItem } from "models.slint";
 import { TrackRow, BlockHeader, Tab } from "rows.slint";
-import { CardTile } from "shelf.slint";
+import { CardTile, TopArtistArea } from "shelf.slint";
 
 component EntityCard inherits Rectangle {
     in property <image> cover;
@@ -19,7 +19,7 @@ component EntityCard inherits Rectangle {
         height: parent.width;
         radius: Theme.radius-size-l;
         source: cover;
-        if ta.has-hover: Rectangle { background: #0000001a; }
+        if reveal.k > 0: Rectangle { background: #000000.with-alpha(0.1 * reveal.k); }
     }
     Label {
         y: parent.width + 8px;
@@ -39,6 +39,7 @@ component EntityCard inherits Rectangle {
         font-weight: 500;
         color: Theme.controls-color-primary-text-enabled;
     }
+    reveal := Reveal { on: ta.has-hover; key: root.title; }
     ta := TouchArea {
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
@@ -262,8 +263,8 @@ component CollectionContent inherits TouchArea {
                         font-weight: 500;
                         color: Theme.controls-color-primary-text-enabled;
                     }
-                    TouchArea {
-                        mouse-cursor: MouseCursor.pointer;
+                    TopArtistArea {
+                        item: a;
                         clicked => { App.open-top-artist(i); }
                     }
                 }

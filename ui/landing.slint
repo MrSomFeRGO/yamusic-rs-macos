@@ -1,7 +1,7 @@
 // Лендинги по скелету сервера: «Для вас и Тренды», «Концерты», «Книги и подкасты», «Чарт».
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, Cover, Pic, Shimmer, ExplicitMark, NavCircle, ScrollBar, CarouselMemory, Label } from "widgets.slint";
+import { Icons, Icon, Cover, Pic, Shimmer, ExplicitMark, NavCircle, ScrollBar, CarouselMemory, Label, Reveal } from "widgets.slint";
 import { T, App } from "state.slint";
 import { LBlock, LCard, LTab, ChartRow, TrackItem } from "models.slint";
 import { TrackRow, ChartLine } from "rows.slint";
@@ -211,16 +211,19 @@ component LTile inherits Rectangle {
             color: Theme.controls-color-primary-text-enabled;
         }
     }
+    reveal := Reveal { on: ta.has-hover; key: root.card.title; }
     ta := TouchArea {
         y: 0;
         height: root.size;
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.open(); }
-        if ta.has-hover && !root.card.round && root.card.playlist-target != "": PlaylistCardActions {
+        if reveal.k > 0 && !root.card.round && root.card.playlist-target != "": PlaylistCardActions {
+            reveal: reveal.k;
             target: root.card.playlist-target;
             title: root.card.title;
         }
-        if ta.has-hover && (root.card.round || root.card.playlist-target == ""): CardPlay {
+        if reveal.k > 0 && (root.card.round || root.card.playlist-target == ""): CardPlay {
+            reveal: reveal.k;
             round: root.card.round;
             clicked => { root.play(); }
         }

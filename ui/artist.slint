@@ -1,7 +1,7 @@
 // Страница исполнителя.
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, Cover, Shimmer, NavArrows, ScrollBar, Label } from "widgets.slint";
+import { Icons, Icon, Cover, Shimmer, NavArrows, ScrollBar, Label, Reveal } from "widgets.slint";
 import { T, App } from "state.slint";
 import { TrackRow, BlockHeader } from "rows.slint";
 import { Shelf, PlaylistCardActions } from "shelf.slint";
@@ -183,6 +183,7 @@ export component ArtistPage inherits Rectangle {
                             color: Theme.controls-color-primary-text-enabled;
                         }
                     }
+                    release-reveal := Reveal { on: release-ta.has-hover; key: App.ar-release[0].title; }
                     release-ta := TouchArea {
                         x: 0;
                         y: 44px;
@@ -190,7 +191,8 @@ export component ArtistPage inherits Rectangle {
                         height: 204px + 8px + release-title.height + 44px;
                         mouse-cursor: MouseCursor.pointer;
                         clicked => { App.open-card("ar-release", 0); }
-                        if release-ta.has-hover && App.ar-release[0].playlist-target != "": PlaylistCardActions {
+                        if release-reveal.k > 0 && App.ar-release[0].playlist-target != "": PlaylistCardActions {
+                            reveal: release-reveal.k;
                             y: 0;
                             height: 204px;
                             target: App.ar-release[0].playlist-target;
