@@ -1,18 +1,36 @@
-# Каждый push и PR: clippy, тесты и сборки в артефактах: exe для Windows, .deb, .rpm и
-# AppImage для Linux (x86_64 и aarch64), APK для Android. Тег v* (например v1.0.1): то же
-# и релиз со всеми файлами. Его создаёт отдельное задание после всех сборок. Встроенная
-# обновлялка на Windows ищет в релизе yamusic-rs.exe, на Android — APK.
+# PR в main и ручной запуск (с выбором цели): clippy, тесты и сборки в артефактах: exe для
+# Windows, .deb, .rpm и AppImage для Linux (x86_64 и aarch64), APK для Android. Тег v*
+# (например v1.0.1): то же и релиз со всеми файлами. Встроенная обновлялка на Windows ищет
+# в релизе yamusic-rs.exe, на Android — APK.
 name: Сборка
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
   pull_request:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Цель сборки'
+        type: choice
+        default: all
+        options:
+          - all
+          - android
+          - windows
+          - linux
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.target) || '' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -50,6 +68,7 @@ jobs:
   # Ubuntu 22.04 — самая старая glibc (2.35) среди поддерживаемых: собранное здесь
   # запускается и на ней, и на всех более новых дистрибутивах.
   linux:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'linux'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -104,6 +123,7 @@ jobs:
   # Нативный ARM-раннер на той же Ubuntu 22.04 (glibc 2.35), без qemu и кросс-тулчейна.
   # Clippy и тесты уже прошли на x86_64, здесь только сборка и пакеты.
   linux-arm64:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'linux'
     runs-on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v7
@@ -151,6 +171,7 @@ jobs:
   # APK для телефонов (arm64-v8a, Android 8+). Ключ выпуска лежит в секретах репозитория,
   # без него по тегу сборка падает: APK с другой подписью не встанет поверх уже установленного.
   android:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'android'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -202,13 +223,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      # В «What's Changed» GitHub кладёт только PR: свои коммиты дописываем туда же.
+      # В «What's Changed» GitHub кладёт только PR: прямые коммиты без PR дописываем туда же.
       - name: Заметки релиза
         env:
           GH_TOKEN: ${{ github.token }}
@@ -216,23 +238,59 @@ jobs:
         run: |
           prev=$(gh release view --json tagName --jq .tagName)
           gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" -f previous_tag_name="$prev" --jq .body > notes.md
-          # Свои коммиты, без PR: заголовок «… (#N)» ставит squash-слияние PR, «X.Y.Z» — коммит версии.
-          gh api "repos/$GH_REPO/compare/$prev...$GITHUB_REF_NAME" --paginate --jq '.commits[]
-            | (.commit.message | split("\n")[0]) as $t
-            | select(($t | test("\\(#[0-9]+\\)")) or ($t | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) | not)
-            | "* \($t) by @\(.author.login // .commit.author.name) in \(.html_url)"' > own.md
+          gh api "repos/$GH_REPO/compare/$prev...$GITHUB_REF_NAME" --paginate --slurp > compare.json
           python3 - <<'EOF'
+          import json, os, re, subprocess
+
+          repo = os.environ['GH_REPO']
           notes = open('notes.md', encoding='utf8').read()
-          own = open('own.md', encoding='utf8').read().strip()
+          pages = json.load(open('compare.json', encoding='utf8'))
+          commits = [c for p in pages for c in p.get('commits', [])]
+          compare_shas = {c['sha'] for c in commits}
+
+          def gh_json(endpoint, paginate=False):
+              cmd = ['gh', 'api', endpoint]
+              if paginate:
+                  cmd += ['--paginate', '--slurp']
+              return json.loads(subprocess.check_output(cmd, text=True))
+
+          pr_shas, pr_sigs = set(), set()
+          for pr_num in sorted(set(re.findall(r'/pull/(\d+)\b', notes))):
+              pr = gh_json(f'repos/{repo}/pulls/{pr_num}')
+              merge_sha = pr.get('merge_commit_sha')
+              if merge_sha:
+                  pr_shas.add(merge_sha)
+              if pr.get('commits', 0) > 1 or merge_sha not in compare_shas:
+                  for page in gh_json(f'repos/{repo}/pulls/{pr_num}/commits', paginate=True):
+                      for c in page:
+                          pr_shas.add(c['sha'])
+                          pr_sigs.add((c['commit']['author']['date'], c['commit']['message'].strip()))
+
+          own = []
+          for c in commits:
+              msg = c['commit']['message']
+              title = msg.split('\n', 1)[0]
+              sig = (c['commit']['author']['date'], msg.strip())
+              if (
+                  c['sha'] in pr_shas
+                  or sig in pr_sigs
+                  or re.search(r'\(#\d+\)', title)
+                  or re.fullmatch(r'\d+\.\d+\.\d+', title)
+              ):
+                  continue
+              author = (c.get('author') or {}).get('login') or c['commit']['author']['name']
+              own.append(f"* {title} by @{author} in {c['html_url']}")
+
           head = "## What's Changed\n"
           if own:
+              block = '\n'.join(own)
               if head in notes:
                   i = notes.index(head) + len(head)
                   j = notes.find('\n\n', i)
                   j = len(notes) if j < 0 else j
-                  notes = notes[:j] + '\n' + own + notes[j:]
+                  notes = notes[:j] + '\n' + block + notes[j:]
               else:
-                  notes = head + own + '\n\n' + notes
+                  notes = head + block + '\n\n' + notes
           open('notes.md', 'w', encoding='utf8').write(notes)
           EOF
 
