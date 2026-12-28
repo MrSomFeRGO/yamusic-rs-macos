@@ -8,7 +8,7 @@ use super::target;
 use super::client::{now, short, Api};
 use super::types::{
     album_card, parse_album, parse_artist, parse_pin, parse_playlist, parse_top_artist, parse_track, playlist_card, playlist_entry_track,
-    playlist_remove_index, parse_vibe_room, s, tabs, Artist, Card, Collection, Pin, Playlist, Res, Track, VibeRoom,
+    playlist_remove_index, parse_vibe_room, s, str_of, tabs, Artist, Card, Collection, Pin, Playlist, Res, Track, VibeRoom,
 };
 
 /// Предел оригинала на размер своего трека: 400 МБ.
@@ -284,6 +284,16 @@ impl Api {
     pub fn playlists(&self, uid: &str) -> Res<Vec<Playlist>> {
         let v = self.get(&format!("/users/{uid}/playlists/list"), &[])?;
         Ok(v.as_array().map(|a| a.iter().filter_map(parse_playlist).collect()).unwrap_or_default())
+    }
+
+    /// Название плейлиста без загрузки всех треков.
+    pub fn playlist_title(&self, uid: &str, kind: &str) -> Option<String> {
+        let title = self
+            .get(&format!("/users/{uid}/playlists"), &[("kinds", kind), ("rich-tracks", "false")])
+            .ok()
+            .and_then(|v| v.as_array()?.first().map(|p| str_of(p, "title")))
+            .filter(|t| !t.is_empty());
+        title.or_else(|| (kind == "3").then(|| "Мне нравится".into()))
     }
 
     /// Какие из плейлистов `kinds` уже содержат трек: так оригинал ставит галочки в меню.

@@ -64,6 +64,19 @@ pub(super) fn player_tint(c: [u8; 3]) -> Color {
     from_hsl(h, s, 20.0)
 }
 
+/// Заголовок источника в «Моей волне» и признак показа плашки контекста со сбросом.
+pub(super) fn source_label(source: &Source) -> (String, bool) {
+    let title = match source {
+        Source::Wave => return ("Моя волна".to_string(), false),
+        Source::Seed { header, title, .. } if title.trim().is_empty() => header.trim().to_string(),
+        Source::Seed { header, title, .. } if header == "Моя волна" || header.trim().is_empty() => title.trim().to_string(),
+        Source::Seed { header, title, .. } => format!("{} «{}»", header.trim(), title.trim()),
+        Source::List { title, .. } => title.trim().to_string(),
+    };
+    let context = !title.is_empty();
+    (title, context)
+}
+
 impl Ctx {
     pub(super) fn toast(self: &Rc<Self>, msg: impl Into<String>) {
         let ui = self.ui();
@@ -158,13 +171,7 @@ impl Ctx {
         app.set_is_wave(s.source.station().is_some());
         app.set_nonmusic(s.track.as_ref().is_some_and(Track::is_nonmusic));
         // Обычная «Моя волна» подписана просто; всё остальное — «челка» со сбросом.
-        let (source_title, context) = match &s.source {
-            Source::Wave => ("Моя волна".to_string(), false),
-            Source::Seed { header, title, .. } if title.is_empty() => (header.clone(), true),
-            Source::Seed { header, title, .. } if header == "Моя волна" => (title.clone(), true),
-            Source::Seed { header, title, .. } => (format!("{header} «{title}»"), true),
-            Source::List { title, .. } => (title.clone(), true),
-        };
+        let (source_title, context) = source_label(&s.source);
         app.set_source_title(source_title.into());
         app.set_wave_context(context);
         self.sync_wave_menu(&s.source);
@@ -789,4 +796,30 @@ pub(super) fn bind(app: &App, player: &Player) {
 fn classic_hq_maps_to_excellent_without_changing_modern() {
     assert_eq!([0, 1, 2].map(|q| quality_value(true, q)), [2, 1, 0]);
     assert_eq!([0, 1, 2].map(|q| quality_value(false, q)), [0, 1, 2]);
+}
+
+#[cfg(test)]
+#[test]
+fn source_label_hides_empty_context_pill() {
+    assert_eq!(source_label(&Source::Wave), ("Моя волна".into(), false));
+    assert_eq!(
+        source_label(&Source::Seed { station: "artist:1".into(), header: "Моя волна по исполнителю".into(), title: "onda andar".into() }),
+        ("Моя волна по исполнителю «onda andar»".into(), true)
+    );
+    assert_eq!(
+        source_label(&Source::Seed { station: "mood:calm".into(), header: "Моя волна".into(), title: "Спокойная".into() }),
+        ("Спокойная".into(), true)
+    );
+    assert_eq!(
+        source_label(&Source::List { kind: ListKind::Playlist, id: "1:2".into(), title: "Избранное".into() }),
+        ("Избранное".into(), true)
+    );
+    assert_eq!(
+        source_label(&Source::List { kind: ListKind::Playlist, id: "1:2".into(), title: String::new() }),
+        (String::new(), false)
+    );
+    assert_eq!(
+        source_label(&Source::Seed { station: "x".into(), header: String::new(), title: String::new() }),
+        (String::new(), false)
+    );
 }

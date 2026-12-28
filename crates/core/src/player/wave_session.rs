@@ -25,6 +25,67 @@ struct WaveState {
     at: u64,
 }
 
+struct SavedSource {
+    entity_type: String,
+    entity_id: String,
+    header: String,
+    title: String,
+}
+
+fn source_entity(source: &Source, uid: &str) -> Option<SavedSource> {
+    let (entity_type, entity_id, header, title) = match source {
+        Source::Seed { station, header, title } if !station.is_empty() && !title.is_empty() => {
+            ("RADIO", station.clone(), header.clone(), title.clone())
+        }
+        Source::List { kind: ListKind::Playlist, id, title } if !id.is_empty() && !title.is_empty() => {
+            ("PLAYLIST", id.clone(), String::new(), title.clone())
+        }
+        Source::List { kind: ListKind::Likes, title, .. } if !uid.is_empty() && !title.is_empty() => {
+            ("PLAYLIST", format!("{uid}:3"), String::new(), title.clone())
+        }
+        Source::List { kind: ListKind::Album, id, title } if !id.is_empty() && !title.is_empty() => {
+            ("ALBUM", id.clone(), String::new(), title.clone())
+        }
+        Source::List { kind: ListKind::Artist, id, title } if !id.is_empty() && !title.is_empty() => {
+            ("ARTIST", id.clone(), String::new(), title.clone())
+        }
+        _ => return None,
+    };
+    Some(SavedSource { entity_type: entity_type.into(), entity_id, header, title })
+}
+
+fn save_source_at(path: &std::path::Path, s: &SavedSource) {
+    let v = serde_json::json!({
+        "entity_type": s.entity_type,
+        "entity_id": s.entity_id,
+        "header": s.header,
+        "title": s.title,
+    });
+    if let Err(e) = std::fs::write(path, v.to_string()) {
+        log(format!("source.json: {e}"));
+    }
+}
+
+fn load_source_at(path: &std::path::Path) -> Option<SavedSource> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let str_at = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    let title = str_at("title");
+    if title.is_empty() {
+        return None;
+    }
+    Some(SavedSource {
+        entity_type: str_at("entity_type"),
+        entity_id: str_at("entity_id"),
+        header: str_at("header"),
+        title,
+    })
+}
+
+fn split_playlist_id(id: &str) -> Option<(&str, &str)> {
+    id.split_once(':').or_else(|| id.split_once('_')).filter(|(u, k)| !u.is_empty() && !k.is_empty())
+}
+
 fn load_wave_state() -> Option<WaveState> {
     let text = std::fs::read_to_string(crate::config::dir().join("wave.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -130,6 +191,11 @@ pub(super) fn fetch_resume(api: &Api) -> Res<Option<Resume>> {
 }
 
 pub(super) fn resolve_playing(api: &Api, p: Playing) -> Res<Option<Resume>> {
+    let saved = (!cfg!(test)).then(|| load_source_at(&crate::config::dir().join("source.json"))).flatten();
+    resolve_playing_with(api, p, saved.as_ref())
+}
+
+fn resolve_playing_with(api: &Api, p: Playing, saved: Option<&SavedSource>) -> Res<Option<Resume>> {
     let Some(current) = p.track_id() else { return Ok(None) };
     // Волна дальше подберёт треки сама, из её очереди нужен только текущий.
     let (ids, selected) = if p.entity_type == "RADIO" {
@@ -146,11 +212,12 @@ pub(super) fn resolve_playing(api: &Api, p: Playing) -> Res<Option<Resume>> {
     let artist = |id: &str| track.artist_list.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default();
     let album = |id: &str| if track.album_id.as_deref() == Some(id) { track.album_title.clone() } else { String::new() };
     let entity = p.entity_id;
+    let saved_match = saved.filter(|s| s.entity_type == p.entity_type && s.entity_id == entity);
     let source = match p.entity_type.as_str() {
         "RADIO" if entity == WAVE => Source::Wave,
         "RADIO" => {
             let (kind, id) = entity.split_once(':').unwrap_or((entity.as_str(), ""));
-            let (header, title) = match kind {
+            let (default_header, track_title) = match kind {
                 "artist" => ("Моя волна по исполнителю", artist(id)),
                 "album" => ("Моя волна по альбому", album(id)),
                 "track" if id == track.id => ("Моя волна по треку", track.title.clone()),
@@ -158,15 +225,50 @@ pub(super) fn resolve_playing(api: &Api, p: Playing) -> Res<Option<Resume>> {
                 "playlist" => ("Моя волна по плейлисту", String::new()),
                 _ => ("Моя волна", String::new()),
             };
-            let (header, title) = match title.is_empty().then(|| api.wave_title(&entity)).flatten() {
-                Some((desc, name)) => (if desc.is_empty() { header.to_string() } else { desc }, name),
-                None => (header.to_string(), title),
+            let (header, title) = if let Some(s) = saved_match {
+                let h = if s.header.is_empty() { default_header.to_string() } else { s.header.clone() };
+                (h, s.title.clone())
+            } else if !track_title.is_empty() {
+                (default_header.to_string(), track_title)
+            } else if let Some((desc, name)) = api.wave_title(&entity) {
+                (if desc.is_empty() { default_header.to_string() } else { desc }, name)
+            } else {
+                let fetched = match kind {
+                    "artist" if !id.is_empty() => api.artist_title(id),
+                    "album" if !id.is_empty() => api.album_title(id),
+                    "track" if !id.is_empty() => api.tracks(&[id.to_string()]).ok().and_then(|mut ts| ts.pop()).map(|t| t.title),
+                    "playlist" => split_playlist_id(id).and_then(|(u, k)| api.playlist_title(u, k)),
+                    _ => None,
+                };
+                (default_header.to_string(), fetched.unwrap_or_default())
             };
             Source::Seed { station: entity.clone(), header, title }
         }
-        "PLAYLIST" => Source::List { kind: ListKind::Playlist, title: String::new(), id: entity },
-        "ALBUM" => Source::List { kind: ListKind::Album, title: album(&entity), id: entity },
-        "ARTIST" => Source::List { kind: ListKind::Artist, title: artist(&entity), id: entity },
+        "PLAYLIST" => {
+            let title = saved_match
+                .map(|s| s.title.clone())
+                .or_else(|| split_playlist_id(&entity).and_then(|(u, k)| api.playlist_title(u, k)))
+                .unwrap_or_default();
+            Source::List { kind: ListKind::Playlist, title, id: entity }
+        }
+        "ALBUM" => {
+            let local = album(&entity);
+            let title = saved_match
+                .map(|s| s.title.clone())
+                .or_else(|| (!local.is_empty()).then_some(local))
+                .or_else(|| (!entity.is_empty()).then(|| api.album_title(&entity)).flatten())
+                .unwrap_or_default();
+            Source::List { kind: ListKind::Album, title, id: entity }
+        }
+        "ARTIST" => {
+            let local = artist(&entity);
+            let title = saved_match
+                .map(|s| s.title.clone())
+                .or_else(|| (!local.is_empty()).then_some(local))
+                .or_else(|| (!entity.is_empty()).then(|| api.artist_title(&entity)).flatten())
+                .unwrap_or_default();
+            Source::List { kind: ListKind::Artist, title, id: entity }
+        }
         _ => Source::List { kind: ListKind::Tracks, id: String::new(), title: String::new() },
     };
     Ok(Some(Resume { source, tracks, index, repeat: p.repeat, order, position: p.progress_ms as f32 / 1000.0 }))
@@ -447,6 +549,16 @@ impl WaveTracker {
         }
     }
 
+    pub fn remember_source(&self, source: &Source, uid: &str, bg: &Sender<Job>) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(saved) = source_entity(source, uid) else { return };
+        let _ = bg.send(Box::new(move || {
+            save_source_at(&crate::config::dir().join("source.json"), &saved);
+        }));
+    }
+
     pub fn remember_wave(&self, source: &Source, uid: &str, t: &Track, bg: &Sender<Job>) {
         if source.station() == Some(self.played_station.as_str()) && !t.batch_id.is_empty() {
             self.save_wave_with(source, uid, Some(t.full_id()), bg);
@@ -557,6 +669,108 @@ impl WaveTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mock_api(handler: impl Fn(&str) -> serde_json::Value + Send + 'static) -> (Api, std::thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for stream in server.incoming().flatten() {
+                let mut sock = stream;
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = sock.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&req);
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                if path == "/__stop" {
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                    break;
+                }
+                let body = handler(path).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        (Api::local_server(format!("http://{addr}")), handle)
+    }
+
+    #[test]
+    fn resolve_playing_restores_playlist_and_radio_titles_from_saved_or_api() {
+        let (api, handle) = mock_api(|path| match path {
+            "/tracks" => serde_json::json!({"result": [{"id": "10", "title": "Song", "artists": [{"id": "99", "name": "Other"}]}]}),
+            "/rotor/wave/last" => serde_json::json!({"result": {"seeds": ["user:onyourwave"], "name": ""}}),
+            "/artists/42/brief-info" => serde_json::json!({"result": {"artist": {"id": "42", "name": "onda andar"}}}),
+            p if p.starts_with("/users/7/playlists?") => serde_json::json!({"result": [{"kind": 5, "title": "Ночной драйв"}]}),
+            _ => serde_json::json!({"result": {}}),
+        });
+
+        // Волна по исполнителю, когда текущий трек другого артиста: имя берётся из API.
+        let p_artist = Playing {
+            entity_type: "RADIO".into(),
+            entity_id: "artist:42".into(),
+            track_ids: vec!["10".into()],
+            ..Playing::default()
+        };
+        let r = resolve_playing_with(&api, p_artist, None).unwrap().unwrap();
+        assert_eq!(
+            r.source,
+            Source::Seed { station: "artist:42".into(), header: "Моя волна по исполнителю".into(), title: "onda andar".into() }
+        );
+
+        // Волна по плейлисту и обычный плейлист без локального кэша восстанавливают название из API.
+        let p_radio_pl = Playing {
+            entity_type: "RADIO".into(),
+            entity_id: "playlist:7_5".into(),
+            track_ids: vec!["10".into()],
+            ..Playing::default()
+        };
+        let r = resolve_playing_with(&api, p_radio_pl, None).unwrap().unwrap();
+        assert_eq!(
+            r.source,
+            Source::Seed { station: "playlist:7_5".into(), header: "Моя волна по плейлисту".into(), title: "Ночной драйв".into() }
+        );
+
+        let p_pl = Playing {
+            entity_type: "PLAYLIST".into(),
+            entity_id: "7:5".into(),
+            track_ids: vec!["10".into()],
+            ..Playing::default()
+        };
+        let r = resolve_playing_with(&api, p_pl, None).unwrap().unwrap();
+        assert_eq!(r.source, Source::List { kind: ListKind::Playlist, id: "7:5".into(), title: "Ночной драйв".into() });
+
+        // Сохранённый источник на диске восстанавливает точный заголовок и название.
+        let path = std::env::temp_dir().join(format!("yamusic-rs-source-test-{}.json", std::process::id()));
+        let saved = source_entity(
+            &Source::Seed { station: "mood:calm".into(), header: "Моя волна".into(), title: "Спокойная".into() },
+            "7",
+        )
+        .unwrap();
+        save_source_at(&path, &saved);
+        let loaded = load_source_at(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let p_mood = Playing {
+            entity_type: "RADIO".into(),
+            entity_id: "mood:calm".into(),
+            track_ids: vec!["10".into()],
+            ..Playing::default()
+        };
+        let r = resolve_playing_with(&api, p_mood, Some(&loaded)).unwrap().unwrap();
+        assert_eq!(r.source, Source::Seed { station: "mood:calm".into(), header: "Моя волна".into(), title: "Спокойная".into() });
+
+        let _ = api.get_raw("/__stop");
+        handle.join().unwrap();
+    }
 
     #[test]
     fn partial_play_goes_once_after_30_seconds() {

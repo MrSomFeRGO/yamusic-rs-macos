@@ -514,7 +514,8 @@ export component WavePage inherits Rectangle {
     property <length> blob: root.width * 0.6 * 1.107;
     // Пока грузится следующий трек, волна не на паузе (#287).
     property <bool> paused: App.has-track && !App.playing && (App.user-paused || !App.loading);
-    property <length> title-y: App.wave-context ? 84px : 98px;
+    property <bool> show-context: App.wave-context && App.source-title != "";
+    property <length> title-y: show-context ? 84px : 98px;
     // Высота окна и сдвиги по замерам оригинала при 700–1100: плеер прижат к низу (H − 248),
     // заголовок и пятно — к середине; ниже 800 отступы меньше.
     property <length> wh: root.height + 20px;
@@ -638,7 +639,7 @@ export component WavePage inherits Rectangle {
     }
 
     // Источник: «Моя волна» — просто подпись; волна по треку, исполнителю или вайбу — «челка» со сбросом.
-    if App.has-track && !App.wave-context: Label {
+    if App.has-track && !show-context && App.source-title != "": Label {
         x: text-x;
         y: 38px;
         width: text-w;
@@ -906,7 +907,7 @@ export component WavePage inherits Rectangle {
     if App.wave-menu-open && App.wave-menu: TouchArea {
         clicked => { App.wave-menu-open = false; }
     }
-    if App.has-track && App.wave-context: ContextPill {
+    if App.has-track && show-context: ContextPill {
         x: text-x;
         y: 24px;
         width: text-w;

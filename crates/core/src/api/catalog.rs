@@ -260,11 +260,15 @@ impl Api {
     }
 
     /// Исполнитель и сколько человек слушали его за месяц.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn artist_brief(&self, id: &str) -> Res<(Artist, Option<u64>)> {
         let info = self.get_raw(&format!("/artists/{id}/brief-info"))?;
         let a = info.get("artist").and_then(parse_artist).ok_or("нет данных об исполнителе")?;
         Ok((a, info.pointer("/stats/lastMonthListeners").and_then(|x| x.as_u64())))
+    }
+
+    /// Имя исполнителя по id для восстановления источника.
+    pub fn artist_title(&self, id: &str) -> Option<String> {
+        self.artist_brief(id).ok().map(|(a, _)| a.name).filter(|n| !n.is_empty())
     }
 
     pub fn tracks(&self, ids: &[String]) -> Res<Vec<Track>> {
@@ -346,6 +350,13 @@ impl Api {
         let v = self.get(&format!("/albums/{id}/with-tracks"), &[])?;
         let album = parse_album(&v).ok_or("нет данных об альбоме")?;
         Ok((album, album_tracks(&v)))
+    }
+
+    /// Название альбома по id без загрузки списка треков.
+    pub fn album_title(&self, id: &str) -> Option<String> {
+        let v = self.get(&format!("/albums/{id}"), &[]).ok()?;
+        let title = str_of(&v, "title");
+        (!title.is_empty()).then_some(title)
     }
 
     pub fn lyrics(&self, track_id: &str) -> Res<Lyrics> {

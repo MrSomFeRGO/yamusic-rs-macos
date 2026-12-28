@@ -260,6 +260,7 @@ impl Engine {
     }
 
     pub(super) fn set_source(&mut self, src: Source) {
+        self.wave.remember_source(&src, &self.uid, &self.bg);
         self.q.set_source(src.clone());
         self.sh().source = src;
     }
