@@ -242,6 +242,7 @@ impl Ctx {
             "skin:modern" | "skin:classic" => {
                 let classic = id == "skin:classic";
                 app.set_classic(classic);
+                app.set_quality(super::player_ui::quality_value(classic, self.st.borrow().cfg.quality) as i32);
                 yamusic_core::api::CLASSIC.store(classic, Ordering::Relaxed);
                 super::shell::rescale(&ui, true);
                 let mut st = self.st.borrow_mut();
