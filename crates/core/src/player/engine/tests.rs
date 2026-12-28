@@ -169,6 +169,57 @@ fn login_retries_after_network_error() {
 }
 
 #[test]
+fn wave_back_survives_manual_next() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let track = |id: &str| crate::api::parse_track(&serde_json::json!({"id":id, "title":id})).unwrap();
+    e.q.history.push(track("B"));
+    let mut a = track("A");
+    a.batch_id = "b".into();
+    e.wave.session = "s".into();
+    e.q.current = Some(a);
+    e.cmd(Cmd::Prev);
+    e.cmd(Cmd::Enqueue { tracks: vec![track("M")], next: true });
+    e.cmd(Cmd::Next);
+    assert_eq!(e.q.current.as_ref().unwrap().id, "M");
+    assert_eq!(e.q.queue.front().map(|t| t.id.as_str()), Some("A"));
+}
+
+fn wave_with_manual_insert() -> QueueState {
+    let track = |id: &str, explicit: bool| {
+        let mut t = crate::api::parse_track(&serde_json::json!({"id":id, "title":id})).unwrap();
+        t.batch_id = "wave".into();
+        t.explicit = explicit;
+        t
+    };
+    let mut q = QueueState { queue: [track("A", false), track("R", false)].into(), returned: 1, ..Default::default() };
+    q.enqueue(vec![track("M", false), track("E", true)], true);
+    q
+}
+
+#[test]
+fn filtering_a_manual_insert_keeps_only_the_returned_track() {
+    let mut q = wave_with_manual_insert();
+    q.apply_explicit_filter(false, true, false);
+    assert_eq!(q.returned, 2);
+    assert_eq!(q.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["M", "A"]);
+}
+
+#[test]
+fn jumping_over_a_returned_track_does_not_pin_another_recommendation() {
+    let mut q = QueueState::default();
+    for id in 1..=4 {
+        let mut t = crate::api::parse_track(&serde_json::json!({"id":id,"title":"t"})).unwrap();
+        t.batch_id = "b".into();
+        q.queue.push_back(t);
+    }
+    q.returned = 2;
+    assert!(q.jump(2));
+    assert_eq!(q.pop_next().0.unwrap().id, "3");
+    q.retain_wave_refresh();
+    assert!(q.queue.is_empty());
+}
+
+#[test]
 fn wave_skip_keeps_tracks_returned_by_back() {
     let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     let t = |id: u32| {
@@ -322,7 +373,10 @@ fn explicit_filter_survives_repeat_and_previous() {
     let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     let blocked = crate::api::parse_track(&serde_json::json!({"id":1,"title":"E","explicit":true})).unwrap();
     let allowed = crate::api::parse_track(&serde_json::json!({"id":2,"title":"A"})).unwrap();
+    let mut wave = wave_with_manual_insert();
     let previous = crate::api::ALLOW_EXPLICIT.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let next = wave.pop_next().0;
+    wave.retain_wave_refresh();
     engine.q.list = Some(ListPlay { deferred: VecDeque::new(), all: vec![blocked.clone(), allowed.clone()], after: After::Loop });
     engine.q.repeat = Repeat::All;
     engine.play_from_queue();
@@ -348,6 +402,8 @@ fn explicit_filter_survives_repeat_and_previous() {
     let still = engine.q.current.as_ref().map(|t| t.id.clone());
     let told = engine.sh().error.is_some();
     crate::api::ALLOW_EXPLICIT.store(previous, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(next.unwrap().id, "M");
+    assert_eq!(wave.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["A"]);
     assert_eq!(still.as_deref(), Some("1"));
     assert!(told);
     assert_eq!(resumed.as_deref(), Some("1"));
