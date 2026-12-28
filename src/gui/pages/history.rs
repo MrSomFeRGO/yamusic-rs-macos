@@ -5,13 +5,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, ModelRc, VecModel};
 use yamusic_core::api::Track;
 use yamusic_core::api::history::{Day, Kind};
 use yamusic_core::data::net_store::Data;
 use yamusic_core::player::{Cmd, ListKind, Source};
 
-use crate::gui::{covers, with_ctx, App, Ctx, HistRow, HistTab};
+use crate::gui::covers::{Cover, CoverModel};
+use crate::gui::{with_ctx, App, Ctx, HistRow, HistTab};
 use crate::gui::player_ui::rgb;
 
 #[derive(Clone, Copy)]
@@ -24,8 +25,6 @@ enum Row {
 #[derive(Default)]
 struct HistState {
     shown: Option<Arc<Data>>,
-    model: Option<Rc<VecModel<HistRow>>>,
-    covers: covers::Recent,
     rows: Vec<Row>,
     ys: Vec<f32>,
     ends: Vec<f32>,
@@ -81,10 +80,10 @@ impl Ctx {
     fn show_history(self: &Rc<Self>, data: Arc<Data>) {
         let today = chrono::Local::now().date_naive();
         let (mut items, mut rows, mut ys, mut ends, mut tabs, mut tab_titles) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-        let mut push = |r: HistRow, row: Row, h: f32| {
+        let mut push = |r: HistRow, cover: Option<Cover<HistRow>>, row: Row, h: f32| {
             ys.push(r.y);
             ends.push(r.y + h);
-            items.push(r);
+            items.push((r, cover.into_iter().collect()));
             rows.push(row);
         };
         let mut y = 16.0;
@@ -95,7 +94,7 @@ impl Ctx {
             let (tab, title) = yamusic_core::api::history::day_titles(&d.date, today);
             tabs.push(y);
             tab_titles.push(HistTab { title: tab.into(), y });
-            push(HistRow { kind: 0, y, title: title.into(), ..Default::default() }, Row::Day, 26.0);
+            push(HistRow { kind: 0, y, title: title.into(), ..Default::default() }, None, Row::Day, 26.0);
             y += 42.0;
             for (gi, g) in d.groups.iter().enumerate() {
                 if gi > 0 {
@@ -120,7 +119,8 @@ impl Ctx {
                         arrow: g.kind != Kind::Wave,
                         ..Default::default()
                     };
-                    push(row, Row::Group(di, gi), h);
+                    let cover = self.cover(g.cover.as_deref(), 58.0, |r: &mut HistRow, img| r.cover = img);
+                    push(row, cover, Row::Group(di, gi), h);
                     y += h + 12.0;
                 }
                 let album = g.kind == Kind::Album;
@@ -132,24 +132,22 @@ impl Ctx {
                         item: self.track_item(t),
                         ..Default::default()
                     };
-                    push(row, Row::Track(di, gi, ti), 56.0);
+                    let cover = (!album).then(|| self.cover(t.cover.as_deref(), 40.0, |r: &mut HistRow, img| r.item.cover = img)).flatten();
+                    push(row, cover, Row::Track(di, gi, ti), 56.0);
                     y += 56.0;
                 }
             }
         }
-        let model = Rc::new(VecModel::from(items));
         let ui = self.ui();
         let app = ui.global::<App>();
-        app.set_hist_count(0);
-        app.set_hist_rows(ModelRc::from(model.clone()));
-        app.set_hist_tabs(ModelRc::from(Rc::new(VecModel::from(tab_titles))));
-        app.set_hist_height(y + 40.0);
         HS.with(|h| {
             let mut h = h.borrow_mut();
             h.shown = Some(data);
-            h.model = Some(model);
             (h.rows, h.ys, h.ends, h.tabs) = (rows, ys, ends, tabs);
         });
+        app.set_hist_rows(ModelRc::from(CoverModel::new(&self.images, items)));
+        app.set_hist_tabs(ModelRc::from(Rc::new(VecModel::from(tab_titles))));
+        app.set_hist_height(y + 40.0);
         self.hist_window();
     }
 
@@ -196,37 +194,6 @@ impl Ctx {
         days(&data).get(d)?.groups.get(g)?.tracks.get(t).cloned()
     }
 
-    fn hist_cover(self: &Rc<Self>, i: usize) {
-        let Some((data, row)) = self.hist_row(i) else { return };
-        let Some(model) = HS.with(|h| h.borrow().model.clone()) else { return };
-        let far = HS.with(|h| h.borrow_mut().covers.touch(i));
-        if let Some((far, mut r)) = far.and_then(|far| Some((far, model.row_data(far)?))) {
-            r.cover = Image::default();
-            r.item.cover = Image::default();
-            model.set_row_data(far, r);
-        }
-        let has = |r: &HistRow| if r.kind == 1 { r.cover.size().width > 0 } else { r.item.cover.size().width > 0 };
-        if model.row_data(i).is_none_or(|r| has(&r)) {
-            return;
-        }
-        let days = days(&data);
-        let (uri, size) = match row {
-            Row::Group(d, g) => (days[d].groups[g].cover.clone(), self.size_for(58.0)),
-            Row::Track(d, g, t) if days[d].groups[g].kind != Kind::Album => (days[d].groups[g].tracks[t].cover.clone(), self.size_for(40.0)),
-            _ => return,
-        };
-        let Some(uri) = uri else { return };
-        self.images.get_shown(&yamusic_core::api::pic(&uri, size), size, move |img| {
-            if let Some(mut r) = model.row_data(i) {
-                match r.kind {
-                    1 => r.cover = img.clone(),
-                    _ => r.item.cover = img.clone(),
-                }
-                model.set_row_data(i, r);
-            }
-        });
-    }
-
     fn hist_play(self: &Rc<Self>, i: usize) {
         let Some((data, Row::Track(d, g, t))) = self.hist_row(i) else { return };
         let g = &days(&data)[d].groups[g];
@@ -266,7 +233,6 @@ pub(super) fn register(app: &App) {
             c.hist_window();
         })
     });
-    app.on_hist_cover(|i| with_ctx(|c| c.hist_cover(i.max(0) as usize)));
     app.on_hist_play(|i| with_ctx(|c| c.hist_play(i.max(0) as usize)));
     app.on_hist_like(|i| with_ctx(|c| c.hist_like(i.max(0) as usize)));
     app.on_hist_open(|i| with_ctx(|c| c.hist_open(i.max(0) as usize)));
