@@ -110,6 +110,13 @@ impl Ctx {
         if app.get_page() == Page::Settings {
             app.set_discord_status(self.platform.discord_status().into());
         }
+        // Ошибка плеера — тостом, иначе сбой проходит молча: одно и то же сообщение один раз.
+        if let Some((e, _)) = &s.error {
+            if self.st.borrow().playback.error.as_deref() != Some(e.as_str()) {
+                self.st.borrow_mut().playback.error = Some(e.clone());
+                self.toast(e.clone());
+            }
+        }
         if s.status == Status::Ready && self.st.borrow().net.is_none() {
             self.on_ready(&s.uid);
         }

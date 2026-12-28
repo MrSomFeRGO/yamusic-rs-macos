@@ -191,6 +191,8 @@ pub(super) struct PlaybackUiState {
     pub queue_ids: Vec<String>,
     pub trailer: Option<Trailer>,
     pub plays_sent: u64,
+    /// Последняя ошибка плеера: одно и то же сообщение показываем один раз.
+    pub error: Option<String>,
 }
 
 /// Станции «Радио» классического интерфейса.

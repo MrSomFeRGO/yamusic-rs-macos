@@ -445,6 +445,31 @@ fn wave_rejects_list_repeat() {
 }
 
 #[test]
+fn failed_output_keeps_the_track_and_play_opens_it_again() {
+    let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let track = crate::api::parse_track(&serde_json::json!({"id": 7, "title": "Track", "durationMs": 120000})).unwrap();
+    engine.q.current = Some(track);
+    engine.paused = false;
+    let buf = Buf::from_bytes(include_bytes!("../../../tests/fixtures/silence.mp3"));
+    let audio = (buf.clone(), Decoded::open(buf.reader()).unwrap(), "MP3".into());
+    engine.play_loaded(audio);
+    if engine.audio.is_some() {
+        // Звуковая карта открылась: неудачи с выходом не было. Сразу отпускаем её — другие
+        // тесты считают потоки PipeWire этого процесса.
+        engine.audio = None;
+        return;
+    }
+    assert!(engine.loaded, "трек потерян после неудачи с выходом");
+    assert!(engine.current_buf.is_some(), "скачанный трек не оставлен");
+    assert!(engine.paused, "неудача с выходом оставила плеер играющим");
+    let told = engine.sh().error.as_ref().map(|(e, _)| e.clone()).unwrap_or_default();
+    assert_eq!(told, super::output::NO_OUTPUT, "нет подсказки про выход");
+    // Play снова пробует открыть выход.
+    engine.cmd(Cmd::Resume);
+    assert!(engine.sh().error.is_some(), "Play не повторил попытку открыть выход");
+}
+
+#[test]
 fn wave_drops_list_repeat_and_keeps_track_repeat() {
     let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     engine.q.repeat = Repeat::All;
