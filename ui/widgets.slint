@@ -382,19 +382,21 @@ export component TipLayer inherits Rectangle {
     }
 }
 
-// Круглая кнопка на сером фоне (лайк, закреп, «ещё» в шапке страницы).
+// Круглая кнопка поверх обложки карточки (играть, закреп, лайк, «ещё»).
 export component CircleButton inherits Rectangle {
     in property <image> icon;
     in property <length> diameter: 40px;
     in property <length> icon-size: 24px;
-    in property <brush> icon-color: Theme.controls-color-secondary-on-default-enabled;
+    in property <bool> light;
+    in property <brush> icon-color: light ? #1a1a1a : Theme.controls-color-secondary-on-default-hovered;
     callback clicked;
     width: diameter;
     height: diameter;
     border-radius: diameter / 2;
-    background: ta.pressed ? Theme.controls-color-secondary-default-pressed
-        : ta.has-hover ? Theme.controls-color-secondary-default-hovered
-        : Theme.controls-color-secondary-default-enabled;
+    background: light
+        ? (ta.has-hover || ta.pressed ? #e6e6e6 : #ffffff)
+        : (ta.has-hover || ta.pressed ? Theme.controls-color-secondary-card-hovered
+            : Theme.controls-color-secondary-card-enabled);
     animate background { duration: App.motion ? Theme.duration-transition : 0ms; }
     Icon { source: icon; size: icon-size; colorize: icon-color; }
     ta := TouchArea {

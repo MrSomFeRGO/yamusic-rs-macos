@@ -10,12 +10,12 @@ export component PlaylistCardActions inherits Rectangle {
     in property <string> target;
     in property <string> title;
     property <PlaylistCardState> state: App.playlist-card-state(target, App.playlist-card-revision);
-    property <brush> ink: App.classic ? #e6e6e6 : Theme.controls-color-secondary-on-default-enabled;
+    property <brush> ink: Theme.controls-color-secondary-on-default-hovered;
     border-radius: Theme.radius-size-l;
     background: #00000059;
 
     CircleButton {
-        icon-color: root.ink;
+        light: true;
         x: 12px;
         y: parent.height - self.height - 12px;
         diameter: 48px;
