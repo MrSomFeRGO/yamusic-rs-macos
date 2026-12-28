@@ -187,6 +187,8 @@ enum Leave {
     WaitPause(Instant),
 }
 
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct Worker {
     device: String,
     events: Sender<Event>,
@@ -196,9 +198,17 @@ struct Worker {
     versions: Versions,
     revision: u64,
     sent: u64,
-    // Последняя отправленная очередь. Статус нельзя применять к другой очереди после обрыва.
+    /// Максимальный серверный/чужой timestamp_ms: защита от отстающих локальных часов.
+    floor: u64,
+    // Последняя подтверждённая очередь. Статус нельзя применять к другой очереди после обрыва.
     queue_version: Option<u64>,
+    /// Отправленная, но ещё не подтверждённая сервером очередь.
+    inflight_queue: Option<(u64, Now)>,
+    /// Отправленный захват активности, пока сервер его ещё не отразил в ответе.
+    claiming: Option<(u64, Instant)>,
     started: u64,
+    started_at: Instant,
+    retried: bool,
 }
 
 impl Worker {
@@ -209,12 +219,35 @@ impl Worker {
             updates,
             volume,
             started,
+            started_at: Instant::now(),
+            retried: false,
             pending: Pending::default(),
             versions: Versions::default(),
             revision: 0,
             sent: 0,
+            floor: 0,
             queue_version: None,
+            inflight_queue: None,
+            claiming: None,
         }
+    }
+
+    fn bump_floor(&mut self, state: &Value) {
+        for v in [
+            &state["timestamp_ms"],
+            &state["player_state"]["status"]["version"]["timestamp_ms"],
+            &state["player_state"]["player_queue"]["version"]["timestamp_ms"],
+        ] {
+            if let Some(t) = num(v).filter(|&t| t < u64::MAX) {
+                self.floor = self.floor.max(t);
+            }
+        }
+    }
+
+    fn next_ts(&mut self) -> u64 {
+        let ts = now_ms().max(self.sent.saturating_add(1)).max(self.floor.saturating_add(1));
+        self.sent = ts;
+        ts
     }
 
     fn drain(&mut self) -> bool {
@@ -237,7 +270,10 @@ impl Worker {
             let start = Instant::now();
             match self.connected(token) {
                 Ok(()) => break,
-                Err(e) => log(format!("ynison: {e}")),
+                Err(e) => {
+                    self.retried = true;
+                    log(format!("ynison: {e}"));
+                }
             }
             if self.pending.done.is_some() {
                 break;
@@ -264,15 +300,41 @@ impl Worker {
         if let Some(e) = state.get("error").filter(|e| !e.is_null()) {
             return Err(format!("сервер отклонил состояние: {e}"));
         }
-        // Даже первая попытка могла надолго задержаться из-за отсутствия сети.
-        let newer = |key: &str| {
-            let v = &state["player_state"][key]["version"];
-            foreign(v, &self.device) && num(&v["timestamp_ms"]).is_some_and(|t| t > self.started)
+        self.bump_floor(state);
+        let player = &state["player_state"];
+        let status = &player["status"]["version"];
+        let queue = &player["player_queue"]["version"];
+        if let Some((ver, _)) = &self.inflight_queue {
+            if queue["device_id"] == self.device && num(&queue["version"]) == Some(*ver) {
+                self.queue_version = Some(*ver);
+                self.inflight_queue = None;
+            }
+        }
+        // После задержки без сети сверяем время по серверным часам, а не по локальным.
+        let server_now = num(&state["timestamp_ms"]).unwrap_or_default();
+        let origin = if server_now > 0 {
+            server_now.saturating_sub(self.started_at.elapsed().as_millis() as u64)
+        } else {
+            self.started
         };
-        if initial && (newer("status") || newer("player_queue")) {
+        let newer = |v: &Value| {
+            foreign(v, &self.device)
+                && num(&v["timestamp_ms"]).is_some_and(|t| t > origin && (server_now == 0 || t <= server_now))
+        };
+        if initial && self.retried && (newer(status) || newer(queue)) {
             return Ok(false);
         }
-        for event in self.versions.observe(state, &self.device, initial) {
+        let active = state["active_device_id_optional"].as_str().unwrap_or_default();
+        let mut waiting_claim = false;
+        if let Some((claim_ts, at)) = self.claiming {
+            let confirmed = |v: &Value| v["device_id"] == self.device && num(&v["version"]).is_some_and(|n| n >= claim_ts);
+            if active == self.device || confirmed(status) || confirmed(queue) || at.elapsed() >= CLAIM_TIMEOUT {
+                self.claiming = None;
+            } else {
+                waiting_claim = true;
+            }
+        }
+        for event in self.versions.observe(state, &self.device, initial || waiting_claim) {
             match event {
                 Event::Lost => return Ok(false),
                 Event::Player(..) => {
@@ -280,6 +342,7 @@ impl Worker {
                     self.revision += 1;
                     self.pending.queue = None;
                     self.pending.status = None;
+                    self.inflight_queue = None;
                 }
                 Event::Volume(v) => {
                     self.volume = v;
@@ -302,16 +365,39 @@ impl Worker {
         };
         tcp.set_read_timeout(Some(Duration::from_millis(80))).map_err(|e| e.to_string())?;
         let result = self.exchange(&mut ws, &state);
+        self.claiming = None;
         let _ = ws.close(None);
         result
     }
 
     /// Возвращает true, если отправили позицию и можно ждать подтверждения.
     fn send_pending(&mut self, ws: &mut Socket, reclaim: &mut bool) -> Res<bool> {
+        let mut sent_player = false;
+        let claim = self.queue_version.is_none() && self.inflight_queue.is_none();
+        if self.pending.status.is_some() {
+            let ts = self.next_ts();
+            if let Some(mut msg) = self.pending.player_request(&self.device, ts, claim) {
+                let playing = self.pending.status.is_some_and(|s| !s.paused);
+                let mut claimed = claim && playing;
+                if *reclaim && playing {
+                    msg["activity_interception_type"] = json!("INTERCEPT_IF_NO_ONE_ACTIVE");
+                    *reclaim = false;
+                    claimed = true;
+                }
+                send_json(ws, msg)?;
+                if let Some(now) = self.pending.queue.take() {
+                    self.inflight_queue = Some((ts, now));
+                }
+                self.pending.status = None;
+                if claimed {
+                    self.claiming = Some((ts, Instant::now()));
+                }
+                sent_player = true;
+            }
+        }
         if let Some(volume) = self.pending.volume {
             self.volume = volume;
-            let ts = now_ms().max(self.sent + 1);
-            self.sent = ts;
+            let ts = self.next_ts();
             let mut msg = request(&self.device, ts);
             msg["update_volume_info"] = json!({
                 "device_id": self.device,
@@ -320,21 +406,7 @@ impl Worker {
             send_json(ws, msg)?;
             self.pending.volume = None;
         }
-        let ts = now_ms().max(self.sent + 1);
-        if let Some(mut msg) = self.pending.player_request(&self.device, ts, self.queue_version.is_none()) {
-            if *reclaim && self.pending.status.is_some_and(|s| !s.paused) {
-                msg["activity_interception_type"] = json!("INTERCEPT_IF_NO_ONE_ACTIVE");
-                *reclaim = false;
-            }
-            send_json(ws, msg)?;
-            self.sent = ts;
-            if self.pending.queue.take().is_some() {
-                self.queue_version = Some(ts);
-            }
-            self.pending.status = None;
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(sent_player)
     }
 
     // После обрыва не переносим позицию на чужую очередь.
@@ -350,6 +422,15 @@ impl Worker {
     }
 
     fn exchange(&mut self, ws: &mut Socket, state: &Value) -> Res<()> {
+        if let Some((ver, now)) = self.inflight_queue.take() {
+            let qv = &state["player_state"]["player_queue"]["version"];
+            if qv["device_id"] == self.device && num(&qv["version"]) == Some(ver) {
+                self.queue_version = Some(ver);
+            } else if self.pending.queue.is_none() {
+                self.pending.status.get_or_insert(now.playback);
+                self.pending.queue = Some(now);
+            }
+        }
         if self.queue_version.is_some_and(|sent| !self.can_resume(state, sent)) {
             return Ok(());
         }
@@ -364,7 +445,8 @@ impl Worker {
         loop {
             match leave {
                 Leave::Open | Leave::SendPause => {
-                    if !self.drain() || (self.queue_version.is_none() && self.pending.status.is_some_and(|s| s.paused)) {
+                    let idle = self.queue_version.is_none() && self.inflight_queue.is_none();
+                    if !self.drain() || (idle && self.pending.status.is_some_and(|s| s.paused)) {
                         return Ok(());
                     }
                     // До Pong успеем получить уже отправленные сервером команды другого клиента.
