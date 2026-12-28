@@ -104,14 +104,21 @@ impl Ctx {
         let app = ui.global::<App>();
 
         if let Status::Failed(e) = &s.status {
-            // Токен отозван или истёк — обратно на экран входа.
-            if self.st.borrow().net.is_none() && e.contains("токен") && !app.get_logged_out() {
-                self.st.borrow_mut().cfg.forget_token();
-                self.st.borrow().cfg.save();
-                self.login_start();
+            if yamusic_core::api::is_auth_error(e) {
+                self.handle_auth_expired();
             } else if app.get_toast().is_empty() && !app.get_logged_out() {
                 self.toast(e.clone());
             }
+        }
+        let net_auth_failed = self.st.borrow().net.as_ref().is_some_and(Net::take_auth_failed);
+        if net_auth_failed {
+            self.handle_auth_expired();
+        }
+        let need_refresh_check = !app.get_logged_out()
+            && s.status == Status::Ready
+            && self.st.borrow().last_refresh_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(6 * 3600));
+        if need_refresh_check {
+            self.refresh_token_if_needed();
         }
         if app.get_page() == Page::Settings {
             app.set_discord_status(self.platform.discord_status().into());
@@ -279,6 +286,7 @@ impl Ctx {
         let weak = self.ui.clone();
         let api = net.api.clone();
         let uid = uid.to_string();
+        let auth_gen = self.st.borrow().auth_gen;
         std::thread::spawn(move || {
             let about = api.about();
             let pins = api.pins();
@@ -291,6 +299,9 @@ impl Ctx {
             let likes_private = settings.as_ref().and_then(|v| v.get("userMusicVisibility").and_then(|s| s.as_str())).map(|s| s == "private");
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
+                    if c.st.borrow().auth_gen != auth_gen {
+                        return;
+                    }
                     let Some(ui) = weak.upgrade() else { return };
                     let app = ui.global::<App>();
                     match about {

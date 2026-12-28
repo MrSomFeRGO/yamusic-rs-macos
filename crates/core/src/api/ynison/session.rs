@@ -31,6 +31,7 @@ pub(crate) enum Change {
 
 pub(crate) enum Event {
     Lost,
+    AuthFailed(String),
     Player(Playing, Change),
     Volume(f32),
 }
@@ -270,6 +271,11 @@ impl Worker {
             let start = Instant::now();
             match self.connected(token) {
                 Ok(()) => break,
+                Err(e) if crate::api::is_auth_error(&e) => {
+                    log(format!("ynison: {e}"));
+                    let _ = self.events.send(Event::AuthFailed(e));
+                    break;
+                }
                 Err(e) => {
                     self.retried = true;
                     log(format!("ynison: {e}"));
@@ -336,7 +342,7 @@ impl Worker {
         }
         for event in self.versions.observe(state, &self.device, initial || waiting_claim) {
             match event {
-                Event::Lost => return Ok(false),
+                Event::Lost | Event::AuthFailed(_) => return Ok(false),
                 Event::Player(..) => {
                     // Уже поставленные в канал локальные снимки старше этой команды.
                     self.revision += 1;

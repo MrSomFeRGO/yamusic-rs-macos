@@ -152,16 +152,16 @@ fn logout_clears_track_repeat() {
 fn login_retries_after_network_error() {
     let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     e.api = Some(Api::new(""));
-    e.handle(Msg::Account(Err("сеть: operation timed out".into())));
+    e.handle(Msg::Account(0, Err("сеть: operation timed out".into())));
     assert!(matches!(e.sh().status, Status::Failed(_)));
     assert!(e.api.is_some());
     let (at, n) = e.account_retry.expect("повтор назначен");
     assert_eq!(n, 1);
     assert!(at > Instant::now() + Duration::from_millis(1500));
-    e.handle(Msg::Account(Err("сеть: connection refused".into())));
+    e.handle(Msg::Account(0, Err("сеть: connection refused".into())));
     assert_eq!(e.sh().status, Status::Connecting);
     assert_eq!(e.account_retry.map(|(_, n)| n), Some(2));
-    e.handle(Msg::Account(Err("нет доступа (HTTP 401) — токен не подошёл или истёк.".into())));
+    e.handle(Msg::Account(0, Err("нет доступа (HTTP 401) — токен не подошёл или истёк.".into())));
     assert!(e.account_retry.is_none() && e.api.is_none());
     assert_eq!(account_retry_delay(1), Duration::from_secs(2));
     assert_eq!(account_retry_delay(5), Duration::from_secs(30));
@@ -467,6 +467,63 @@ fn failed_output_keeps_the_track_and_play_opens_it_again() {
     // Play снова пробует открыть выход.
     engine.cmd(Cmd::Resume);
     assert!(engine.sh().error.is_some(), "Play не повторил попытку открыть выход");
+}
+
+#[test]
+fn auth_401_fails_immediately_and_update_token_restores_session() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let t1 = crate::api::parse_track(&serde_json::json!({"id": 1, "title": "One", "durationMs": 120000})).unwrap();
+    let t2 = crate::api::parse_track(&serde_json::json!({"id": 2, "title": "Two", "durationMs": 120000})).unwrap();
+    e.api = Some(Api::new("old"));
+    e.uid = "u1".into();
+    e.sh().status = Status::Ready;
+    e.q.current = Some(t1);
+    e.q.queue.push_back(t2);
+    e.paused = false;
+
+    // 401 при загрузке трека сразу переводит статус в Failed и не проматывает очередь.
+    e.on_load_error("нет доступа (HTTP 401 Unauthorized) — токен не подошёл или истёк.".into());
+    assert!(matches!(e.sh().status, Status::Failed(_)));
+    assert!(e.paused);
+    assert_eq!(e.q.current.as_ref().map(|t| t.id.as_str()), Some("1"));
+    assert_eq!(e.errors_in_row, 0);
+
+    // Обновление токена заменяет Api и возвращает Ready без потери трека и очереди.
+    e.cmd(Cmd::UpdateToken("fresh".into()));
+    assert_eq!(e.api.as_ref().map(Api::token), Some("fresh"));
+    assert_eq!(e.sh().status, Status::Ready);
+    assert_eq!(e.q.current.as_ref().map(|t| t.id.as_str()), Some("1"));
+    assert_eq!(e.q.queue.len(), 1);
+}
+
+#[test]
+fn logout_resets_engine_state_and_drops_stale_account_reply() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.api = Some(Api::new("old"));
+    e.uid = "u1".into();
+    e.errors_in_row = 5;
+    e.progress.insert("ep1".into(), 42.0);
+    e.wave.tune = Some(vec!["settingMoodEnergy:fun".into()]);
+    {
+        let mut s = e.sh();
+        s.status = Status::Ready;
+        s.has_plus = true;
+        s.error = Some(("old err".into(), Instant::now()));
+    }
+    let stale_gen = e.auth_gen;
+
+    e.cmd(Cmd::Logout);
+    assert_eq!(e.errors_in_row, 0);
+    assert!(e.progress.is_empty());
+    assert!(e.wave.tune.is_none());
+    assert_eq!(e.sh().status, Status::LoggedOut);
+    assert!(!e.sh().has_plus);
+    assert!(e.sh().error.is_none());
+
+    // Запоздалый ответ /account/status от прошлой сессии не возвращает вход обратно.
+    e.handle(Msg::Account(stale_gen, Ok(crate::api::Account { uid: "u1".into(), login: "user".into(), has_plus: true })));
+    assert_eq!(e.sh().status, Status::LoggedOut);
+    assert!(e.uid.is_empty());
 }
 
 #[test]

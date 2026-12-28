@@ -209,6 +209,7 @@ impl Engine {
         while let Some(event) = self.ynison.session.as_mut().and_then(Session::poll) {
             match event {
                 Event::Lost => self.lose_ynison(),
+                Event::AuthFailed(e) => self.fail_auth(e),
                 Event::Volume(volume) => {
                     self.ynison.volume_due = None;
                     self.volume = volume;

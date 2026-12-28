@@ -218,6 +218,11 @@ pub(super) struct State {
     pub dark: bool,
     pub uid: String,
     pub net: Option<Net>,
+    /// Поколение сессии входа: отсекает запоздалые ответы после выхода или смены аккаунта.
+    pub auth_gen: u64,
+    pub refreshing_token: bool,
+    pub auth_expired: bool,
+    pub last_refresh_check: Option<Instant>,
     /// Пока пользователь ничего не включил, плеер показывается пустым — как в официальном приложении.
     pub started: bool,
     pub plus_warned: bool,
@@ -246,6 +251,10 @@ impl State {
             dark,
             uid: String::new(),
             net: None,
+            auth_gen: 0,
+            refreshing_token: false,
+            auth_expired: false,
+            last_refresh_check: None,
             started: false,
             plus_warned: false,
             likes_private: false,
@@ -269,5 +278,43 @@ impl State {
     pub(super) fn download_stop(&self) -> Option<&AtomicBool> {
         self.list.shown.as_ref()?;
         self.list.download.as_ref()?.stop_for(&self.uid, self.list.key.as_deref())
+    }
+
+    /// Полный сброс данных и кэшей текущей сессии при выходе или протухании входа.
+    pub(super) fn reset_session(&mut self) {
+        self.auth_gen = self.auth_gen.wrapping_add(1);
+        self.refreshing_token = false;
+        self.auth_expired = false;
+        self.last_refresh_check = None;
+        self.net = None;
+        self.started = false;
+        self.plus_warned = false;
+        self.likes_private = false;
+        self.uid.clear();
+        self.track_id = None;
+        self.experiments.clear();
+        self.nav = NavState::default();
+        self.collection = CollectionState::default();
+        if let Some(dl) = self.list.download.take() {
+            dl.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.list = ListState::default();
+        self.artist = ArtistState::default();
+        self.search = SearchState::default();
+        let req = self.browse.play_target_request.wrapping_add(1);
+        self.browse = BrowseState { play_target_request: req, ..BrowseState::default() };
+        self.menu = MenuState::default();
+        self.lyrics = LyricsState::default();
+        self.playback = PlaybackUiState::default();
+        self.classic.radio = RadioState::default();
+        self.wave.wheel.clear();
+        self.wave.wheel_seeds = None;
+        self.wave.tune_seeds.clear();
+        self.wave.liked.clear();
+        self.wave.busy.clear();
+        self.wave.tune.clear();
+        self.wave.cutout_raw = None;
+        self.wave.cutout_gen = self.wave.cutout_gen.wrapping_add(1);
+        self.wave.vibe_key = None;
     }
 }

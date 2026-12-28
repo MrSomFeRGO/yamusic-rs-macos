@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 use state::ListDownload;
-use yamusic_core::api::Track;
+use yamusic_core::api::{Api, Track};
 use yamusic_core::config::{log, Config};
-use yamusic_core::data::net_store::Data;
+use yamusic_core::data::net_store::{Data, Net};
 use yamusic_core::data::save::{list_dir, save_track, saved_already, Naming};
 use yamusic_core::fmt::tracks_word;
 use yamusic_core::player::{Cmd, Loudness};
@@ -17,7 +17,7 @@ use yamusic_core::player::{Cmd, Loudness};
 use crate::platform::sys;
 
 use super::{keys, state, with_ctx, App, Ctx, Page, T, Theme};
-use super::shell::{apply_mode, check_updates_now, clear_update};
+use super::shell::{apply_mode, check_updates_now, clear_update, notifier};
 
 const DONATE_URL: &str = "https://pay.cloudtips.ru/p/befb620d";
 
@@ -88,6 +88,10 @@ impl Ctx {
     fn login_done(self: &Rc<Self>, t: yamusic_core::api::auth::Token) {
         {
             let mut st = self.st.borrow_mut();
+            st.auth_gen = st.auth_gen.wrapping_add(1);
+            st.refreshing_token = false;
+            st.auth_expired = false;
+            st.last_refresh_check = Some(Instant::now());
             st.cfg.token = Some(t.access.clone());
             if t.refresh.is_some() {
                 st.cfg.refresh_token = t.refresh;
@@ -105,64 +109,141 @@ impl Ctx {
     /// Токен живёт около года: за месяц до конца продлеваем его в фоне.
     pub(super) fn refresh_token_if_needed(self: &Rc<Self>) {
         let (refresh, expires) = {
-            let st = self.st.borrow();
+            let mut st = self.st.borrow_mut();
+            st.last_refresh_check = Some(Instant::now());
+            if st.refreshing_token {
+                return;
+            }
             (st.cfg.refresh_token.clone(), st.cfg.token_expires)
         };
         let (Some(refresh), Some(expires)) = (refresh, expires) else { return };
         if expires > yamusic_core::config::now_secs() + 30 * 86400 {
             return;
         }
-        std::thread::spawn(move || match yamusic_core::api::auth::refresh(&refresh) {
-            Ok(t) => {
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_ctx(|c| {
-                        let mut st = c.st.borrow_mut();
-                        st.cfg.token = Some(t.access);
-                        if t.refresh.is_some() {
-                            st.cfg.refresh_token = t.refresh;
-                        }
-                        st.cfg.token_expires = t.expires_in.map(|s| yamusic_core::config::now_secs() + s);
-                        st.cfg.save();
-                    })
-                });
+        self.start_token_refresh(refresh, false);
+    }
+
+    /// Токен истёк или отозван (HTTP 401): пробуем продлить по refresh_token, иначе сбрасываем сессию.
+    pub(super) fn handle_auth_expired(self: &Rc<Self>) {
+        if self.ui().global::<App>().get_logged_out() {
+            return;
+        }
+        let refresh = {
+            let mut st = self.st.borrow_mut();
+            st.auth_expired = true;
+            if st.refreshing_token {
+                return;
             }
-            Err(e) => log(format!("продление токена: {e}")),
+            st.cfg.refresh_token.clone()
+        };
+        if let Some(refresh) = refresh {
+            self.start_token_refresh(refresh, true);
+        } else {
+            self.clear_session(false);
+        }
+    }
+
+    fn start_token_refresh(self: &Rc<Self>, refresh: String, expired: bool) {
+        let auth_gen = {
+            let mut st = self.st.borrow_mut();
+            if st.refreshing_token {
+                st.auth_expired |= expired;
+                return;
+            }
+            st.refreshing_token = true;
+            st.auth_expired |= expired;
+            st.auth_gen
+        };
+        std::thread::spawn(move || {
+            let res = yamusic_core::api::auth::refresh(&refresh);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|c| c.finish_token_refresh(auth_gen, res));
+            });
         });
     }
 
+    fn finish_token_refresh(self: &Rc<Self>, auth_gen: u64, res: Result<yamusic_core::api::auth::Token, String>) {
+        let was_expired = {
+            let mut st = self.st.borrow_mut();
+            if st.auth_gen != auth_gen {
+                return;
+            }
+            st.refreshing_token = false;
+            std::mem::take(&mut st.auth_expired)
+        };
+        match res {
+            Ok(t) => {
+                let (has_net, uid) = {
+                    let mut st = self.st.borrow_mut();
+                    st.cfg.token = Some(t.access.clone());
+                    if t.refresh.is_some() {
+                        st.cfg.refresh_token = t.refresh;
+                    }
+                    st.cfg.token_expires = t.expires_in.map(|s| yamusic_core::config::now_secs() + s);
+                    st.cfg.save();
+                    st.playback.error = None;
+                    let has_net = st.net.is_some();
+                    if has_net {
+                        st.net = Some(Net::new(Api::new(&t.access), st.uid.clone(), notifier()));
+                    }
+                    (has_net, st.uid.clone())
+                };
+                if has_net && !uid.is_empty() {
+                    self.player.send(Cmd::UpdateToken(t.access));
+                    self.refresh();
+                } else {
+                    self.player.send(Cmd::Login(t.access));
+                }
+            }
+            Err(e) => {
+                log(format!("продление токена: {e}"));
+                if was_expired && !e.starts_with("сеть") {
+                    self.clear_session(false);
+                }
+            }
+        }
+    }
+
     fn logout(self: &Rc<Self>) {
+        self.clear_session(true);
+    }
+
+    fn clear_session(self: &Rc<Self>, revoke: bool) {
         self.player.send(Cmd::Logout);
         {
             let mut st = self.st.borrow_mut();
-            if let Some(token) = st.cfg.token.clone() {
-                std::thread::spawn(move || match yamusic_core::api::auth::revoke(&token) {
-                    Ok(()) => log("выход: токен отозван"),
-                    Err(e) => log(format!("выход: токен не отозван: {e}")),
-                });
+            if revoke {
+                if let Some(token) = st.cfg.token.clone() {
+                    std::thread::spawn(move || match yamusic_core::api::auth::revoke(&token) {
+                        Ok(()) => log("выход: токен отозван"),
+                        Err(e) => log(format!("выход: токен не отозван: {e}")),
+                    });
+                }
             }
             st.cfg.forget_token();
             st.cfg.forget_refresh();
             st.cfg.token_expires = None;
             st.cfg.save();
-            st.net = None;
-            st.started = false;
-            st.plus_warned = false;
-            st.likes_private = false;
-            st.uid.clear();
-            st.collection.pins.clear();
-            st.collection.liked_playlists.clear();
-            st.collection.pending_playlist_likes.clear();
-            st.collection.playlist_card_menu = None;
-            st.browse.play_target_request = st.browse.play_target_request.wrapping_add(1);
-            st.nav.history.clear();
-            st.nav.forward.clear();
+            st.reset_session();
         }
+        self.tracks.set_vec(Vec::new());
+        *self.list_covers.borrow_mut() = Default::default();
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_login(SharedString::new());
         app.set_avatar(Image::default());
         app.set_pins(ModelRc::default());
         app.set_fullscreen(false);
+        app.set_queue(ModelRc::default());
+        app.set_wheel(ModelRc::default());
+        app.set_cover(Image::default());
+        app.set_cutout(Image::default());
+        app.set_has_cutout(false);
+        app.set_has_track(false);
+        app.set_playing(false);
+        app.set_title(SharedString::new());
+        app.set_artists(SharedString::new());
+        app.set_plus(false);
         self.navigate(Page::Wave, None, false);
         self.login_start();
     }

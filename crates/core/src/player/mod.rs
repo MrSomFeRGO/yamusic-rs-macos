@@ -113,6 +113,8 @@ pub enum Loudness {
 
 pub enum Cmd {
     Login(String),
+    /// Обновить OAuth-токен в живой сессии без сброса текущего трека и очереди.
+    UpdateToken(String),
     Logout,
     PlayPause,
     /// Снять с паузы (если уже играет — ничего не делать).
@@ -182,7 +184,7 @@ impl Reaction {
 enum Msg {
     Cmd(Cmd),
     Seek { seconds: f32, track_generation: u64, request: u64 },
-    Account(Res<Account>),
+    Account(u64, Res<Account>),
     Likes(String, Res<Vec<String>>),
     Dislikes(String, Res<Vec<String>>),
     ReactionFinished { uid: String, id: String, seq: u64, kind: Reaction, remove: bool, result: Res<()> },
@@ -230,6 +232,19 @@ impl Player {
     }
 
     pub fn send(&self, c: Cmd) {
+        match &c {
+            Cmd::Login(_) => {
+                let mut s = self.shared.lock().unwrap();
+                s.status = Status::Connecting;
+                s.error = None;
+            }
+            Cmd::Logout => {
+                let mut s = self.shared.lock().unwrap();
+                s.status = Status::LoggedOut;
+                s.error = None;
+            }
+            _ => {}
+        }
         let _ = self.tx.send(Msg::Cmd(c));
     }
 

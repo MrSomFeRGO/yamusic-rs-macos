@@ -156,6 +156,11 @@ impl Engine {
     }
 
     pub(super) fn on_load_error(&mut self, e: String) {
+        if crate::api::is_auth_error(&e) {
+            self.wave.listen = None;
+            self.fail_auth(e);
+            return;
+        }
         self.errors_in_row += 1;
         let name = self.q.current.as_ref().map(|t| t.title.clone()).unwrap_or_default();
         self.error(format!("«{name}» не загрузился: {e}"));

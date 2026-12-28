@@ -429,6 +429,7 @@ impl WaveTracker {
         self.wave_restored = false;
         self.clone_pending = false;
         self.restore_last = None;
+        self.tune = None;
     }
 
     /// «Моя волна» после перезапуска продолжается клонированием прошлой сессии.
