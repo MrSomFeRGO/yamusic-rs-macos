@@ -2,11 +2,6 @@ name: Не собирается
 description: Ошибка при сборке из исходников или упаковке
 labels: [build]
 body:
-  - type: markdown
-    attributes:
-      value: |
-        Сначала сверьтесь с [CONTRIBUTING.md](https://github.com/SpolzerMod/yamusic-rs/blob/main/CONTRIBUTING.md): там список зависимостей для каждой системы и решение частой проблемы со скачиванием Skia.
-
   - type: input
     id: os
     attributes:

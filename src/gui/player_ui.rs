@@ -71,6 +71,19 @@ fn merge_likes(current: &mut HashSet<String>, snapshot: impl IntoIterator<Item =
     current.extend(snapshot.into_iter().filter(|key| !changed.contains(key)));
 }
 
+/// Заголовок источника в «Моей волне» и признак показа плашки контекста со сбросом.
+pub(super) fn source_label(source: &Source) -> (String, bool) {
+    let title = match source {
+        Source::Wave => return ("Моя волна".to_string(), false),
+        Source::Seed { header, title, .. } if title.trim().is_empty() => header.trim().to_string(),
+        Source::Seed { header, title, .. } if header == "Моя волна" || header.trim().is_empty() => title.trim().to_string(),
+        Source::Seed { header, title, .. } => format!("{} «{}»", header.trim(), title.trim()),
+        Source::List { title, .. } => title.trim().to_string(),
+    };
+    let context = !title.is_empty();
+    (title, context)
+}
+
 impl Ctx {
     pub(super) fn toast(self: &Rc<Self>, msg: impl Into<String>) {
         let ui = self.ui();
@@ -110,17 +123,31 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
 
+        if !app.get_logged_out() {
+            self.sync_auth(&s.status);
+        }
+        // После сброса сессии снимок ещё может содержать очередь и трек прежнего аккаунта.
+        if app.get_logged_out() {
+            self.platform.update_taskbar(ui.window(), false, false);
+            self.sync_vibe_anim(false, None);
+            return;
+        }
         if let Status::Failed(e) = &s.status {
-            if self.st.borrow().net.is_none() && (e.contains("токен") || e.contains("HTTP 401")) && !app.get_logged_out() {
-                self.login_rejected();
-            } else if app.get_toast().is_empty() && !app.get_logged_out() {
+            if !yamusic_core::api::is_auth_error(e) && app.get_toast().is_empty() {
                 self.toast(e.clone());
             }
         }
         if app.get_page() == Page::Settings {
             app.set_discord_status(self.platform.discord_status().into());
         }
-        if s.status == Status::Ready && !app.get_logged_out() && self.st.borrow().net.is_none() {
+        // Ошибка плеера — тостом, иначе сбой проходит молча: одно и то же сообщение один раз.
+        if let Some((e, _)) = &s.error {
+            if self.st.borrow().playback.error.as_deref() != Some(e.as_str()) {
+                self.st.borrow_mut().playback.error = Some(e.clone());
+                self.toast(e.clone());
+            }
+        }
+        if s.status == Status::Ready && self.st.borrow().net.is_none() {
             self.on_ready(&s.uid);
         }
 
@@ -133,6 +160,9 @@ impl Ctx {
         app.set_user_paused(s.paused);
         self.platform.update_taskbar(ui.window(), started && s.track.is_some(), s.playing);
         self.update_source(&s.source);
+        if app.get_page() == Page::History {
+            self.update_history_current(&s);
+        }
         app.set_likes_revision(s.likes_revision);
         app.set_loading(s.loading);
         app.set_position(s.position);
@@ -148,13 +178,7 @@ impl Ctx {
         app.set_is_wave(s.source.station().is_some());
         app.set_nonmusic(s.track.as_ref().is_some_and(Track::is_nonmusic));
         // Обычная «Моя волна» подписана просто; всё остальное — «челка» со сбросом.
-        let (source_title, context) = match &s.source {
-            Source::Wave => ("Моя волна".to_string(), false),
-            Source::Seed { header, title, .. } if title.is_empty() => (header.clone(), true),
-            Source::Seed { header, title, .. } if header == "Моя волна" => (title.clone(), true),
-            Source::Seed { header, title, .. } => (format!("{header} «{title}»"), true),
-            Source::List { title, .. } => (title.clone(), true),
-        };
+        let (source_title, context) = source_label(&s.source);
         app.set_source_title(source_title.into());
         app.set_wave_context(context);
         self.sync_wave_menu(&s.source);
@@ -807,4 +831,30 @@ fn late_snapshot_preserves_both_directions_of_local_edits() {
     let mut liked = HashSet::from(["added".to_string()]);
     merge_likes(&mut liked, ["removed".into(), "other".into()], HashSet::from(["added".into(), "removed".into()]));
     assert_eq!(liked, HashSet::from(["added".into(), "other".into()]));
+}
+
+#[cfg(test)]
+#[test]
+fn source_label_hides_empty_context_pill() {
+    assert_eq!(source_label(&Source::Wave), ("Моя волна".into(), false));
+    assert_eq!(
+        source_label(&Source::Seed { station: "artist:1".into(), header: "Моя волна по исполнителю".into(), title: "onda andar".into() }),
+        ("Моя волна по исполнителю «onda andar»".into(), true)
+    );
+    assert_eq!(
+        source_label(&Source::Seed { station: "mood:calm".into(), header: "Моя волна".into(), title: "Спокойная".into() }),
+        ("Спокойная".into(), true)
+    );
+    assert_eq!(
+        source_label(&Source::List { kind: ListKind::Playlist, id: "1:2".into(), title: "Избранное".into() }),
+        ("Избранное".into(), true)
+    );
+    assert_eq!(
+        source_label(&Source::List { kind: ListKind::Playlist, id: "1:2".into(), title: String::new() }),
+        (String::new(), false)
+    );
+    assert_eq!(
+        source_label(&Source::Seed { station: "x".into(), header: String::new(), title: String::new() }),
+        (String::new(), false)
+    );
 }

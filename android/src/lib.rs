@@ -531,10 +531,15 @@ fn sync(ui: &App, player: &Player, wave: &Rc<RefCell<Option<wave_gl::Wave>>>, qu
     let status = s.error.as_ref().map(|(e, _)| e.as_str()).unwrap_or(status);
     now.set_status(status.into());
 
-    let ids: Vec<String> = s.upcoming.iter().map(|t| t.id.clone()).collect();
-    if *queue.borrow() != ids {
+    let queue_changed = {
+        let q = queue.borrow();
+        q.len() != s.upcoming.len() || q.iter().zip(&s.upcoming).any(|(a, b)| a != &b.id)
+    };
+    if queue_changed {
         set_queue(ui, &s.upcoming);
-        *queue.borrow_mut() = ids;
+        let mut q = queue.borrow_mut();
+        q.clear();
+        q.extend(s.upcoming.iter().map(|t| t.id.clone()));
     }
     if wave.borrow_mut().as_mut().is_some_and(|w| w.set_mood(s.track.as_ref().and_then(|t| t.mood))) {
         ui.window().request_redraw();
@@ -780,6 +785,9 @@ fn install_wave(ui: &App, fragment: String, wave: Rc<RefCell<Option<wave_gl::Wav
         }
         slint::RenderingState::BeforeRendering => {
             let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_wave_visible() {
+                return;
+            }
             if let Some(w) = wave.borrow_mut().as_mut() {
                 let size = ui.window().size();
                 let shift = (ui.get_wave_shift() * ui.window().scale_factor()).round() as i32;

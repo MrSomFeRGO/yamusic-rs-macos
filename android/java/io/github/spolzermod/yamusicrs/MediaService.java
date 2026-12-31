@@ -66,9 +66,32 @@ public class MediaService extends Service {
     private static Notification notification;
     private static MediaService running;
     private static boolean playing;
+    private static boolean inForeground;
     private static AudioFocusRequest focus;
     private static boolean resumeOnGain;
+    private static boolean pendingPlay;
     private static BroadcastReceiver noisy;
+
+    private static final Runnable clearPendingPlay = new Runnable() {
+        public void run() {
+            pendingPlay = false;
+            if (!playing && !resumeOnGain) {
+                abandonFocus();
+                detachForeground();
+            }
+        }
+    };
+
+    private static void markPendingPlay() {
+        pendingPlay = true;
+        main.removeCallbacks(clearPendingPlay);
+        main.postDelayed(clearPendingPlay, 2000);
+    }
+
+    private static void cancelPendingPlay() {
+        pendingPlay = false;
+        main.removeCallbacks(clearPendingPlay);
+    }
 
     /** Вызывается из Rust с любого потока. */
     public static void update(final Context ctx, final String title, final String artist, final byte[] cover,
@@ -84,19 +107,27 @@ public class MediaService extends Service {
         main.post(new Runnable() {
             public void run() {
                 main.removeCallbacks(watchVolume);
+                resumeOnGain = false;
+                cancelPendingPlay();
                 if (running != null) {
                     running.stopForeground(STOP_FOREGROUND_REMOVE);
+                    inForeground = false;
                     running.stopSelf();
                 }
                 if (app != null) {
-                    app.getSystemService(NotificationManager.class).cancel(ID);
+                    NotificationManager nm = app.getSystemService(NotificationManager.class);
+                    if (nm != null) {
+                        nm.cancel(ID);
+                    }
                 }
                 if (session != null) {
                     session.release();
                     session = null;
                 }
                 notification = null;
-                setPlaying(false);
+                playing = false;
+                abandonFocus();
+                unregisterNoisy();
             }
         });
     }
@@ -108,9 +139,14 @@ public class MediaService extends Service {
             session = new MediaSession(ctx, "yamusic-rs");
             main.post(watchVolume);
             session.setCallback(new MediaSession.Callback() {
-                public void onPlay() { action(PLAY); }
-                public void onPause() { action(PAUSE); }
-                public void onStop() { action(PAUSE); }
+                public void onPlay() {
+                    resumeOnGain = false;
+                    markPendingPlay();
+                    promoteForeground();
+                    action(PLAY);
+                }
+                public void onPause() { onPauseCommand(); }
+                public void onStop() { onPauseCommand(); }
                 public void onSkipToNext() { action(NEXT); }
                 public void onSkipToPrevious() { action(PREV); }
                 public void onSeekTo(long pos) { seek(pos); }
@@ -142,11 +178,7 @@ public class MediaService extends Service {
                 .build());
 
         NotificationManager nm = ctx.getSystemService(NotificationManager.class);
-        if (nm.getNotificationChannel(CHANNEL) == null) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL, "Плеер", NotificationManager.IMPORTANCE_LOW);
-            ch.setShowBadge(false);
-            nm.createNotificationChannel(ch);
-        }
+        ensureChannel(nm);
         // До Android 13 кнопки берутся из уведомления, а не из сессии.
         Notification.Builder b = new Notification.Builder(ctx, CHANNEL)
                 .setSmallIcon(R.drawable.ic_star)
@@ -167,23 +199,72 @@ public class MediaService extends Service {
                         .setShowActionsInCompactView(0, 1, 2));
         notification = b.build();
 
-        if (isPlaying && running == null) {
-            ctx.startForegroundService(new Intent(ctx, MediaService.class));
-        } else if (isPlaying) {
-            running.foreground();
-        } else {
-            if (running != null) {
-                running.stopForeground(STOP_FOREGROUND_DETACH);
+        if (isPlaying) {
+            cancelPendingPlay();
+        }
+        boolean keepForeground = isPlaying || resumeOnGain || pendingPlay;
+        if (keepForeground) {
+            if (running == null) {
+                startServiceSafe(ctx, nm);
+            } else if (inForeground) {
+                notifySafe(nm, notification);
+            } else {
+                running.startInForeground(nm);
             }
-            nm.notify(ID, notification);
+        } else {
+            detachForeground();
+            notifySafe(nm, notification);
         }
         setPlaying(isPlaying);
+    }
+
+    private static void ensureChannel(NotificationManager nm) {
+        if (nm != null && nm.getNotificationChannel(CHANNEL) == null) {
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "Плеер", NotificationManager.IMPORTANCE_LOW);
+            ch.setShowBadge(false);
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    private static void notifySafe(NotificationManager nm, Notification n) {
+        if (nm != null && n != null) {
+            nm.notify(ID, n);
+        }
     }
 
     private static Notification.Action button(Context ctx, int icon, String title, int code) {
         Intent i = new Intent(ctx, MediaService.class).setAction(String.valueOf(code));
         PendingIntent pi = PendingIntent.getForegroundService(ctx, code, i, PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(ctx, icon), title, pi).build();
+    }
+
+    private static void onPauseCommand() {
+        resumeOnGain = false;
+        cancelPendingPlay();
+        action(PAUSE);
+        if (!playing) {
+            abandonFocus();
+            detachForeground();
+        }
+    }
+
+    private static void abandonFocus() {
+        if (focus != null && app != null) {
+            AudioManager am = app.getSystemService(AudioManager.class);
+            if (am != null) {
+                am.abandonAudioFocusRequest(focus);
+            }
+        }
+    }
+
+    private static void unregisterNoisy() {
+        if (noisy != null && app != null) {
+            try {
+                app.unregisterReceiver(noisy);
+            } catch (IllegalArgumentException ignored) {
+            }
+            noisy = null;
+        }
     }
 
     /** Фокус звука и «шумный» выход: звонок ставит паузу, выдернутые наушники тоже. */
@@ -205,58 +286,134 @@ public class MediaService extends Service {
                         .setOnAudioFocusChangeListener(new AudioManager.OnAudioFocusChangeListener() {
                             public void onAudioFocusChange(int change) {
                                 if (change == AudioManager.AUDIOFOCUS_LOSS) {
-                                    action(PAUSE);
+                                    onPauseCommand();
                                 } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                                    resumeOnGain = playing;
+                                    resumeOnGain = playing || pendingPlay || resumeOnGain;
+                                    cancelPendingPlay();
                                     action(PAUSE);
                                 } else if (change == AudioManager.AUDIOFOCUS_GAIN && resumeOnGain) {
                                     resumeOnGain = false;
+                                    markPendingPlay();
+                                    promoteForeground();
                                     action(PLAY);
                                 }
                             }
                         }, main)
                         .build();
             }
-            am.requestAudioFocus(focus);
+            if (am != null) {
+                am.requestAudioFocus(focus);
+            }
             if (noisy == null) {
                 noisy = new BroadcastReceiver() {
-                    public void onReceive(Context c, Intent i) { action(PAUSE); }
+                    public void onReceive(Context c, Intent i) { onPauseCommand(); }
                 };
-                app.registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+                IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+                if (Build.VERSION.SDK_INT >= 33) {
+                    app.registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED);
+                } else {
+                    app.registerReceiver(noisy, filter);
+                }
             }
-        } else if (!resumeOnGain) {
-            if (focus != null) {
-                am.abandonAudioFocusRequest(focus);
-            }
+        } else if (!resumeOnGain && !pendingPlay) {
+            abandonFocus();
         }
-        if (!now && noisy != null) {
-            app.unregisterReceiver(noisy);
-            noisy = null;
+        if (!now) {
+            unregisterNoisy();
         }
     }
 
-    private void foreground() {
-        if (notification == null) {
+    private static void promoteForeground() {
+        if (app == null) {
             return;
         }
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        } else {
-            startForeground(ID, notification);
+        NotificationManager nm = app.getSystemService(NotificationManager.class);
+        if (running == null) {
+            startServiceSafe(app, nm);
+        } else if (!inForeground) {
+            running.startInForeground(nm);
+        }
+    }
+
+    private static void startServiceSafe(Context ctx, NotificationManager nm) {
+        try {
+            ctx.startForegroundService(new Intent(ctx, MediaService.class));
+        } catch (IllegalStateException | SecurityException e) {
+            notifySafe(nm, notification);
+        }
+    }
+
+    private static void detachForeground() {
+        if (running != null && inForeground) {
+            running.stopForeground(STOP_FOREGROUND_DETACH);
+            inForeground = false;
+        }
+    }
+
+    private static Notification fallbackNotification(Context ctx, NotificationManager nm) {
+        ensureChannel(nm);
+        return new Notification.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.drawable.ic_star)
+                .setContentTitle("Яндекс Музыка")
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setShowWhen(false)
+                .build();
+    }
+
+    private static int parseAction(Intent intent) {
+        String a = intent == null ? null : intent.getAction();
+        if (a == null) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(a);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private void startInForeground(NotificationManager nm) {
+        Notification n = notification != null ? notification : fallbackNotification(this, nm);
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(ID, n);
+            }
+            inForeground = true;
+        } catch (IllegalStateException | SecurityException e) {
+            inForeground = false;
+            notifySafe(nm, n);
         }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
-        // Система ждёт startForeground в ответ на startForegroundService, даже если это пауза.
-        foreground();
-        if (!playing) {
-            stopForeground(STOP_FOREGROUND_DETACH);
+        if (app == null) {
+            app = getApplicationContext();
         }
-        String a = intent == null ? null : intent.getAction();
-        if (a != null) {
-            action(Integer.parseInt(a));
+        int code = parseAction(intent);
+        if (code == PLAY) {
+            resumeOnGain = false;
+            markPendingPlay();
+        } else if (code == PAUSE) {
+            resumeOnGain = false;
+            cancelPendingPlay();
+        }
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        // Система ждёт startForeground в ответ на startForegroundService, даже если это пауза.
+        if (!inForeground) {
+            startInForeground(nm);
+        }
+        if (!(playing || resumeOnGain || pendingPlay)) {
+            detachForeground();
+            if (code == PAUSE) {
+                abandonFocus();
+            }
+        }
+        if (code >= 0) {
+            action(code);
         }
         return START_NOT_STICKY;
     }
@@ -270,6 +427,7 @@ public class MediaService extends Service {
     @Override
     public void onDestroy() {
         running = null;
+        inForeground = false;
     }
 
     @Override

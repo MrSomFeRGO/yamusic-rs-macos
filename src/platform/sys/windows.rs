@@ -175,7 +175,7 @@ pub fn wheel_px(horizontal: bool) -> Option<f32> {
         n = default;
     }
     // WHEEL_PAGESCROLL
-    (n != u32::MAX).then(|| n as f32 * 100.0 / 3.0)
+    (n != u32::MAX).then_some(n as f32 * 100.0 / 3.0)
 }
 
 pub fn wide(s: &str) -> Vec<u16> {

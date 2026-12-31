@@ -90,7 +90,7 @@ export component ClassicPlayer inherits Rectangle {
         }
     }
     if on && seek-hot: Rectangle {
-        x: root.rail-x + root.rail-w * root.shown - self.width / 2;
+        x: root.rail-x + max(0px, min(root.rail-w - self.width, root.rail-w * root.shown - self.width / 2));
         y: root.rail-y + 2px - self.height / 2;
         width: 12px;
         height: 12px;
@@ -388,6 +388,7 @@ export component ClassicVolume inherits Rectangle {
     Rectangle {
         x: 160.8px;
         width: 80px;
+        property <float> pointed: max(0, min(1, (volume-ta.mouse-x - 6px) / (self.width - 12px)));
         Rectangle {
             height: 2px;
             background: Classic.player-fg.with-alpha(0.3);
@@ -398,7 +399,7 @@ export component ClassicVolume inherits Rectangle {
             }
         }
         Rectangle {
-            x: (parent.width - 2px) * App.volume + 1px - self.width / 2;
+            x: (parent.width - self.width) * App.volume;
             width: volume-ta.has-hover ? 12px : 3px;
             height: self.width;
             border-radius: self.width / 2;
@@ -408,12 +409,12 @@ export component ClassicVolume inherits Rectangle {
             mouse-cursor: MouseCursor.pointer;
             pointer-event(e) => {
                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
-                    App.set-volume(max(0, min(1, self.mouse-x / self.width)));
+                    App.set-volume(parent.pointed);
                 }
             }
             moved => {
                 if self.pressed {
-                    App.set-volume(max(0, min(1, self.mouse-x / self.width)));
+                    App.set-volume(parent.pointed);
                 }
             }
             scroll-event(e) => {

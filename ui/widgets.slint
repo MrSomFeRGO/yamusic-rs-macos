@@ -347,6 +347,26 @@ export component BarButton inherits Rectangle {
     }
 }
 
+// Плавное появление при наведении: `k` от 0 до 1. Строка или карточка при прокрутке получает
+// другое содержимое, а с ним и `key`: тогда `k` ставится сразу, иначе анимация прежнего
+// доигрывала бы на чужом.
+export component Reveal inherits Rectangle {
+    in property <bool> on;
+    in property <string> key;
+    out property <float> k: on ? 1 : 0;
+    property <string> settled;
+    animate k { enabled: root.settled == root.key; duration: App.motion ? Theme.duration-transition : 0ms; easing: ease; }
+    width: 0px;
+    height: 0px;
+    init => { root.settled = root.key; }
+    changed key => {
+        // Чтение пересчитывает `k`, пока анимация выключена.
+        if root.k >= 0 {
+            root.settled = root.key;
+        }
+    }
+}
+
 // Подсказка поверх всего окна: появляется, если курсор задержался на месте.
 export component TipLayer inherits Rectangle {
     property <string> pending: App.tip;
@@ -383,19 +403,21 @@ export component TipLayer inherits Rectangle {
     }
 }
 
-// Круглая кнопка на сером фоне (лайк, закреп, «ещё» в шапке страницы).
+// Круглая кнопка поверх обложки карточки (играть, закреп, лайк, «ещё»).
 export component CircleButton inherits Rectangle {
     in property <image> icon;
     in property <length> diameter: 40px;
     in property <length> icon-size: 24px;
-    in property <brush> icon-color: Theme.controls-color-secondary-on-default-enabled;
+    in property <bool> light;
+    in property <brush> icon-color: light ? #1a1a1a : Theme.controls-color-secondary-on-default-hovered;
     callback clicked;
     width: diameter;
     height: diameter;
     border-radius: diameter / 2;
-    background: ta.pressed ? Theme.controls-color-secondary-default-pressed
-        : ta.has-hover ? Theme.controls-color-secondary-default-hovered
-        : Theme.controls-color-secondary-default-enabled;
+    background: light
+        ? (ta.has-hover || ta.pressed ? #e6e6e6 : #ffffff)
+        : (ta.has-hover || ta.pressed ? Theme.controls-color-secondary-card-hovered
+            : Theme.controls-color-secondary-card-enabled);
     animate background { duration: App.motion ? Theme.duration-transition : 0ms; }
     Icon { source: icon; size: icon-size; colorize: icon-color; }
     ta := TouchArea {

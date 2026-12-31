@@ -103,6 +103,7 @@ fn ignores_echoes_duplicates_and_late_events() {
 fn stale_local_updates_cannot_overwrite_phone_after_disconnect() {
     let (mut session, updates, events) = Session::channel();
     let mut worker = Worker::new("pc".into(), events, updates, 0.5, 50);
+    worker.retried = true;
     let mut pending = Pending::default();
     pending.push(Update::Queue(queue()));
     let mut state = pending.player_request("phone", 60, true).unwrap()["update_player_state"].take();
@@ -116,6 +117,136 @@ fn stale_local_updates_cannot_overwrite_phone_after_disconnect() {
     state["active_device_id_optional"] = json!("phone");
     session.send(Update::Leave(Some(queue().playback), mpsc::channel().0));
     assert!(!worker.receive(&state, false).unwrap());
+}
+
+#[test]
+fn slow_local_clock_and_pre_claim_frames_do_not_pause_playback() {
+    let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = server.local_addr().unwrap();
+    let (mut session, updates, events) = Session::channel();
+    let future = now_ms() + 3_600_000;
+    let mut worker = Worker::new("pc".into(), events, updates, 0.5, 50);
+    let initial = json!({
+        "timestamp_ms": future,
+        "active_device_id_optional": "phone",
+        "player_state": {
+            "player_queue": { "version": version("phone", future - 10_000) },
+            "status": { "version": version("phone", future - 10_000) },
+        }
+    });
+    let handle = std::thread::spawn(move || {
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (mut socket, _) = tungstenite::client(format!("ws://{addr}"), MaybeTlsStream::Plain(tcp)).unwrap();
+        worker.exchange(&mut socket, &initial).unwrap();
+    });
+    let (tcp, _) = server.accept().unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut peer = tungstenite::accept(tcp).unwrap();
+    let read = |ws: &mut WebSocket<TcpStream>| -> Value { serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap() };
+
+    session.send(Update::Queue(queue()));
+    let msg = read(&mut peer);
+    assert_eq!(msg["activity_interception_type"], "INTERCEPT_EAGER");
+    let ts = num(&msg["player_action_timestamp_ms"]).unwrap();
+    assert!(ts > future, "ts должен быть старше серверных часов: {ts} <= {future}");
+
+    // Промежуточный кадр со старым active до обработки захвата не должен ставить паузу.
+    let stale = json!({
+        "timestamp_ms": future + 1,
+        "active_device_id_optional": "phone",
+        "player_state": {
+            "player_queue": { "version": version("phone", future - 10_000) },
+            "status": { "version": version("phone", future - 5_000) },
+        }
+    });
+    peer.send(Message::text(stale.to_string())).unwrap();
+    assert!(session.rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+    // После подтверждения нашего захвата передача на телефон уже должна отпускать сессию.
+    let ack = json!({
+        "timestamp_ms": future + 2,
+        "active_device_id_optional": "pc",
+        "player_state": {
+            "player_queue": { "version": version("pc", ts) },
+            "status": { "version": version("pc", ts) },
+        }
+    });
+    peer.send(Message::text(ack.to_string())).unwrap();
+    assert!(session.rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+    let handoff = json!({
+        "timestamp_ms": future + 3,
+        "active_device_id_optional": "phone",
+        "player_state": {
+            "player_queue": { "version": version("phone", future + 3) },
+            "status": { "version": version("phone", future + 3) },
+        }
+    });
+    peer.send(Message::text(handoff.to_string())).unwrap();
+    handle.join().unwrap();
+    assert!(matches!(session.poll(), Some(Event::Lost)));
+}
+
+#[test]
+fn retry_checks_foreign_updates_in_server_clock() {
+    let server_now = now_ms() + 7_200_000;
+    let (_session, updates, events) = Session::channel();
+    let mut worker = Worker::new("pc".into(), events, updates, 0.5, 50);
+    worker.retried = true;
+    worker.started_at = Instant::now() - Duration::from_secs(60);
+
+    // Старое состояние телефона до старта сессии не мешает даже при отстающих часах ПК.
+    let old = json!({
+        "timestamp_ms": server_now,
+        "player_state": { "status": { "version": version("phone", server_now - 120_000) } }
+    });
+    assert!(worker.receive(&old, true).unwrap());
+
+    // Чужие часы в будущем относительно сервера не считаются более новым действием.
+    let future_phone = json!({
+        "timestamp_ms": server_now,
+        "player_state": { "status": { "version": version("phone", server_now + 30_000) } }
+    });
+    assert!(worker.receive(&future_phone, true).unwrap());
+
+    // Реальное действие на телефоне за время офлайна останавливает локальный захват.
+    let recent = json!({
+        "timestamp_ms": server_now,
+        "player_state": { "status": { "version": version("phone", server_now - 10_000) } }
+    });
+    assert!(!worker.receive(&recent, true).unwrap());
+}
+
+#[test]
+fn unconfirmed_queue_is_resent_after_reconnect() {
+    let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = server.local_addr().unwrap();
+    let (_session, updates, events) = Session::channel();
+    let mut worker = Worker::new("pc".into(), events, updates, 0.5, 50);
+    worker.inflight_queue = Some((42, queue()));
+    let state = json!({
+        "timestamp_ms": 100,
+        "active_device_id_optional": "phone",
+        "player_state": {
+            "player_queue": { "version": version("phone", 90) },
+            "status": { "version": version("phone", 90) },
+        }
+    });
+    let handle = std::thread::spawn(move || {
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (mut socket, _) = tungstenite::client(format!("ws://{addr}"), MaybeTlsStream::Plain(tcp)).unwrap();
+        let _ = worker.exchange(&mut socket, &state);
+    });
+    let (tcp, _) = server.accept().unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut peer = tungstenite::accept(tcp).unwrap();
+    let msg: Value = serde_json::from_str(peer.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(msg["activity_interception_type"], "INTERCEPT_EAGER");
+    assert!(msg.get("update_player_state").is_some());
+    let _ = peer.close(None);
+    handle.join().unwrap();
 }
 
 #[test]

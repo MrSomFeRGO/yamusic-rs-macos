@@ -412,9 +412,9 @@ export global App {
     in property <int> hist-first;
     in property <int> hist-count;
     in property <length> hist-height;
+    in property <int> hist-current: -1;
     in property <bool> hist-loading;
     callback hist-scrolled(length, length);
-    callback hist-cover(int);
     callback hist-play(int);
     callback hist-like(int);
     callback hist-open(int);
@@ -648,6 +648,9 @@ export global App {
     callback resize-window(int);
     callback toggle-maximize();
     callback window-resized();
+    // Ширина карточек Коллекции и «Исполнителей»: обложки грузятся ровно под неё.
+    in-out property <length> card-w: 186px;
+    callback card-resized();
     // Во сколько раз интерфейс увеличен от 1920 CSS-пикселей ширины (для размеров, заданных в px).
     in property <float> ui-scale: 1;
     // Полный масштаб окна (DPI × ui-scale): сколько физических пикселей в 1px.

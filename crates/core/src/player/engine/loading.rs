@@ -9,6 +9,7 @@ use crate::audio::stream::Buf;
 use crate::config::log;
 use crate::player::{Audio, Msg, PrefetchKey};
 
+use super::output::NO_OUTPUT;
 use super::Engine;
 
 pub(super) fn load_track(api: &Api, t: &Track, quality: u8) -> Res<Audio> {
@@ -120,10 +121,11 @@ impl Engine {
             }
             self.held_pos = None;
         } else {
+            // Оставляем скачанный трек на паузе. Play заново откроет выход и продолжит с held_pos.
             if !paused {
                 self.paused = true;
                 self.publish_status();
-                self.error(super::output::NO_OUTPUT);
+                self.error(NO_OUTPUT);
             }
             self.fade_in = std::time::Duration::ZERO;
             self.held_pos = Some(0.0);
@@ -164,6 +166,11 @@ impl Engine {
     }
 
     pub(super) fn on_load_error(&mut self, e: String) {
+        if crate::api::is_auth_error(&e) {
+            self.wave.listen = None;
+            self.fail_auth(e);
+            return;
+        }
         self.errors_in_row += 1;
         let name = self.q.current.as_ref().map(|t| t.title.clone()).unwrap_or_default();
         self.error(format!("«{name}» не загрузился: {e}"));

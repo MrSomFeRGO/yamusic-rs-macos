@@ -101,9 +101,9 @@ impl RenderBuffer for SoftbufferRenderBuffer {
             // A Wayland commit that attaches a buffer without any damage is not picked up by
             // KWin: it keeps holding the previous buffer and never releases it, so the next
             // `buffer_mut()` blocks forever and the window stops answering pings. Present the
-            // whole buffer instead.
+            // whole buffer instead. Windows doesn't wait for a frame that changes nothing.
             if damage_rects.is_empty() {
-                target_buffer.present()
+                if cfg!(target_os = "windows") { Ok(()) } else { target_buffer.present() }
             } else {
                 target_buffer.present_with_damage(&damage_rects)
             }

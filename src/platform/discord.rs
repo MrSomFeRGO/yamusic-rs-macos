@@ -312,7 +312,7 @@ impl Discord {
                 Some(t) => {
                     let playing = s.playing;
                     let start = now_ms() - (s.position * 1000.0) as i64;
-                    let end = (s.duration > 1.0).then(|| start + (s.duration * 1000.0) as i64);
+                    let end = (s.duration > 1.0).then_some(start + (s.duration * 1000.0) as i64);
                     let changed = match &shown {
                         // Новый трек, пауза/возобновление или перемотка.
                         Some((id, st, was)) => *id != t.id || *was != playing || (playing && (st - start).abs() > 3000),

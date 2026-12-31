@@ -67,6 +67,25 @@ fn late_transfers_cannot_replace_or_pause_new_playback() {
 }
 
 #[test]
+fn token_refresh_invalidates_transfers_from_the_previous_session() {
+    let mut e = engine();
+    e.uid = "u1".into();
+    e.q.current = Some(track(1));
+    e.loaded = true;
+    e.ynison.session = Some(Session::channel().0);
+    e.ynison.remote_pending = true;
+    let request = e.ynison.transfer_request;
+    e.cmd(Cmd::UpdateToken("fresh".into()));
+    assert!(!e.ynison.remote_pending);
+    assert!(claim(&mut e, request, Ok(None)).is_err());
+    assert!(e.paused);
+    e.paused = false;
+    e.ynison.session = Some(Session::channel().0);
+    e.handle(Msg::TransferOut { request });
+    assert!(!e.paused && e.ynison.session.is_some());
+}
+
+#[test]
 fn selecting_the_active_device_supersedes_an_earlier_transfer() {
     let mut e = engine();
     e.api = Some(crate::api::Api::new(""));
@@ -446,6 +465,7 @@ fn queue_edits_keep_the_position_of_the_same_occurrence() {
 fn local_changes_during_remote_load_are_published_once() {
     for cmd in [None, Some(Cmd::PlayPause), Some(Cmd::Repeat(Repeat::All))] {
         let mut e = engine();
+        e.set_source(source());
         let (session, updates, _events) = Session::channel();
         e.ynison.session = Some(session);
         e.q.current = Some(track(1));

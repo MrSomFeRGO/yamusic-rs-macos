@@ -158,6 +158,7 @@ export component Player inherits Rectangle {
     in-out property <bool> open;
     in-out property <bool> lyrics-full;
     in-out property <bool> queue-open;
+    in property <length> bottom-inset;
     // Насколько плеер утянули вниз и тянут ли сейчас.
     in property <length> drag;
     in property <bool> dragging;
@@ -227,7 +228,7 @@ export component Player inherits Rectangle {
             width: root.width;
             height: root.height;
             content-width: self.width;
-            content-height: root.buttons-y + 48px + 140px;
+            content-height: root.buttons-y + 48px + max(140px, 100px + root.bottom-inset);
 
             body := Rectangle {
                 x: (flick.width - self.width) / 2;
@@ -759,7 +760,7 @@ export component Player inherits Rectangle {
 
     if root.mini && !root.lyrics-full && !root.queue-open: MiniPlayer {
         x: (root.width - self.width) / 2;
-        y: root.height - 102.9px;
+        y: root.height - max(104px, 56px + root.bottom-inset + 16px);
         width: min(root.width - 32px, 680px);
         clicked => { flick.content-y = 0; }
     }
@@ -772,7 +773,7 @@ export component Player inherits Rectangle {
             x: (root.width - self.width) / 2;
             y: root.lyrics-y;
             width: root.lyrics-width;
-            height: max(0px, root.height - self.y - 112px);
+            height: max(0px, root.height - self.y - max(112px, 56px + root.bottom-inset + 24px));
             anchor: root.split ? 36px : 96px;
             font-size: 36px;
             gap: 32px;
@@ -781,7 +782,7 @@ export component Player inherits Rectangle {
             x: (root.width - self.width) / 2;
             y: root.lyrics-y;
             width: root.lyrics-width;
-            height: max(0px, root.height - self.y - 112px);
+            height: max(0px, root.height - self.y - max(112px, 56px + root.bottom-inset + 24px));
             VerticalLayout {
                 alignment: start;
                 spacing: 16px;
@@ -812,7 +813,7 @@ export component Player inherits Rectangle {
         }
         MiniPlayer {
             x: (root.width - self.width) / 2;
-            y: root.height - 102.9px;
+            y: root.height - max(104px, 56px + root.bottom-inset + 16px);
             width: min(root.width - 32px, 680px);
             clicked => { root.lyrics-full = false; }
         }
@@ -828,8 +829,9 @@ export component Player inherits Rectangle {
             x: (root.width - self.width) / 2;
             width: min(root.width, 680px);
             content-width: self.width;
-            content-height: (Now.queue.length + 1) * 84.5px + 60px;
+            content-height: (Now.queue.length + 1) * 84.5px + max(60px, 24px + root.bottom-inset);
             Rectangle {
+                y: 0px;
                 height: 76px;
                 background: #ffffff14;
                 Cover {
@@ -948,5 +950,13 @@ export component Player inherits Rectangle {
         icon: Now.icons.queue;
         tint: #ffffffe6;
         clicked => { root.queue-open = !root.queue-open; }
+    }
+
+    // Нижняя системная полоса жестов забирает касания, как под вкладками в nav.
+    TouchArea {
+        x: 0;
+        y: root.height - max(24px, root.bottom-inset);
+        width: root.width;
+        height: max(24px, root.bottom-inset);
     }
 }

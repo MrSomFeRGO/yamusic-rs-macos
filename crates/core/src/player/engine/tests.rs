@@ -164,23 +164,82 @@ fn broken_prefetch_is_not_played_or_crossfaded() {
 }
 
 #[test]
+fn logout_clears_track_repeat() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.cmd(Cmd::Repeat(Repeat::One));
+    e.cmd(Cmd::Logout);
+    assert_eq!(e.q.repeat, Repeat::Off);
+}
+
+#[test]
 fn login_retries_after_network_error() {
     let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     e.api = Some(Api::new(""));
-    e.handle(Msg::Account(Err("сеть: operation timed out".into())));
+    e.handle(Msg::Account(0, Err("сеть: operation timed out".into())));
     assert!(matches!(e.sh().status, Status::Failed(_)));
     assert!(e.api.is_some());
     let (at, n) = e.account_retry.expect("повтор назначен");
     assert_eq!(n, 1);
     assert!(at > Instant::now() + Duration::from_millis(1500));
-    e.handle(Msg::Account(Err("сеть: connection refused".into())));
+    e.handle(Msg::Account(0, Err("сеть: connection refused".into())));
     assert_eq!(e.sh().status, Status::Connecting);
     assert_eq!(e.account_retry.map(|(_, n)| n), Some(2));
-    e.handle(Msg::Account(Err("нет доступа (HTTP 401) — токен не подошёл или истёк.".into())));
+    e.handle(Msg::Account(0, Err("нет доступа (HTTP 401) — токен не подошёл или истёк.".into())));
     assert!(e.account_retry.is_none() && e.api.is_none());
     assert_eq!(account_retry_delay(1), Duration::from_secs(2));
     assert_eq!(account_retry_delay(5), Duration::from_secs(30));
     assert_eq!(account_retry_delay(9), Duration::from_secs(60));
+}
+
+#[test]
+fn wave_back_survives_manual_next() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let track = |id: &str| crate::api::parse_track(&serde_json::json!({"id":id, "title":id})).unwrap();
+    e.q.history.push(track("B"));
+    let mut a = track("A");
+    a.batch_id = "b".into();
+    e.wave.session = "s".into();
+    e.q.current = Some(a);
+    e.cmd(Cmd::Prev);
+    e.cmd(Cmd::Enqueue { tracks: vec![track("M")], next: true });
+    e.cmd(Cmd::Next);
+    assert_eq!(e.q.current.as_ref().unwrap().id, "M");
+    assert_eq!(e.q.queue.front().map(|t| t.id.as_str()), Some("A"));
+}
+
+fn wave_with_manual_insert() -> QueueState {
+    let track = |id: &str, explicit: bool| {
+        let mut t = crate::api::parse_track(&serde_json::json!({"id":id, "title":id})).unwrap();
+        t.batch_id = "wave".into();
+        t.explicit = explicit;
+        t
+    };
+    let mut q = QueueState { queue: [track("A", false), track("R", false)].into(), returned: 1, ..Default::default() };
+    q.enqueue(vec![track("M", false), track("E", true)], true);
+    q
+}
+
+#[test]
+fn filtering_a_manual_insert_keeps_only_the_returned_track() {
+    let mut q = wave_with_manual_insert();
+    q.apply_explicit_filter(false, true, false);
+    assert_eq!(q.returned, 2);
+    assert_eq!(q.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["M", "A"]);
+}
+
+#[test]
+fn jumping_over_a_returned_track_does_not_pin_another_recommendation() {
+    let mut q = QueueState::default();
+    for id in 1..=4 {
+        let mut t = crate::api::parse_track(&serde_json::json!({"id":id,"title":"t"})).unwrap();
+        t.batch_id = "b".into();
+        q.queue.push_back(t);
+    }
+    q.returned = 2;
+    assert!(q.jump(2));
+    assert_eq!(q.pop_next().0.unwrap().id, "3");
+    q.retain_wave_refresh();
+    assert!(q.queue.is_empty());
 }
 
 #[test]
@@ -209,6 +268,14 @@ fn enqueued_list_keeps_its_order() {
     assert_eq!(ids(&e), ["2", "3", "1"]);
     e.cmd(Cmd::Enqueue { tracks: vec![t(4), t(5)], next: false });
     assert_eq!(ids(&e), ["2", "3", "1", "4", "5"]);
+}
+
+#[test]
+fn logout_clears_restored_playback_flag() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.sh().resumed = true;
+    e.cmd(Cmd::Logout);
+    assert!(!e.sh().resumed);
 }
 
 #[test]
@@ -309,11 +376,30 @@ fn queued_likes_keep_the_last_saved_state_on_error() {
 }
 
 #[test]
+fn unshuffle_restores_deferred_list_order() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let tracks = ["A", "B", "C", "D"].map(|id| {
+        crate::api::parse_track(&serde_json::json!({"id":id, "title":id, "explicit":true})).unwrap()
+    });
+    e.q.prepare_play_list(tracks.into(), 0, After::Loop);
+    e.q.shuffle = true;
+    let list = e.q.list.as_ref().unwrap();
+    e.q.queue = [1, 3, 0, 2].map(|i| list.all[i].clone()).into();
+    e.q.defer_explicit();
+    assert!(e.q.queue.is_empty());
+    e.q.set_shuffle(false);
+    assert_eq!(e.q.list.unwrap().deferred.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["B", "C", "D", "A"]);
+}
+
+#[test]
 fn explicit_filter_survives_repeat_and_previous() {
     let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
     let blocked = crate::api::parse_track(&serde_json::json!({"id":1,"title":"E","explicit":true})).unwrap();
     let allowed = crate::api::parse_track(&serde_json::json!({"id":2,"title":"A"})).unwrap();
+    let mut wave = wave_with_manual_insert();
     let previous = crate::api::ALLOW_EXPLICIT.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let next = wave.pop_next().0;
+    wave.retain_wave_refresh();
     engine.q.list = Some(ListPlay { deferred: VecDeque::new(), all: vec![blocked.clone(), allowed.clone()], after: After::Loop });
     engine.q.repeat = Repeat::All;
     engine.play_from_queue();
@@ -339,6 +425,8 @@ fn explicit_filter_survives_repeat_and_previous() {
     let still = engine.q.current.as_ref().map(|t| t.id.clone());
     let told = engine.sh().error.is_some();
     crate::api::ALLOW_EXPLICIT.store(previous, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(next.unwrap().id, "M");
+    assert_eq!(wave.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["A"]);
     assert_eq!(still.as_deref(), Some("1"));
     assert!(told);
     assert_eq!(resumed.as_deref(), Some("1"));
@@ -364,6 +452,101 @@ fn pause_releases_the_playback_stream() {
     assert!(engine.audio.is_none(), "пауза оставила звуковую карту открытой");
     assert!(engine.held_pos.is_some(), "пауза не запомнила позицию");
     assert_eq!(after, before, "после паузы поток PipeWire остался: {after}");
+}
+
+#[test]
+fn wave_rejects_list_repeat() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.cmd(Cmd::Repeat(Repeat::All));
+    assert_eq!(e.q.repeat, Repeat::Off);
+    e.set_source(Source::List { kind: crate::player::ListKind::Album, id: "1".into(), title: String::new() });
+    e.cmd(Cmd::Repeat(Repeat::All));
+    assert_eq!(e.q.repeat, Repeat::All);
+    e.set_source(Source::Seed { station: "artist:5".into(), header: String::new(), title: String::new() });
+    e.cmd(Cmd::Repeat(Repeat::All));
+    assert_eq!(e.q.repeat, Repeat::Off);
+}
+
+#[test]
+fn failed_output_keeps_the_track_and_play_opens_it_again() {
+    let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let track = crate::api::parse_track(&serde_json::json!({"id": 7, "title": "Track", "durationMs": 120000})).unwrap();
+    engine.q.current = Some(track);
+    engine.paused = false;
+    let buf = Buf::from_bytes(include_bytes!("../../../tests/fixtures/silence.mp3"));
+    let audio = (buf.clone(), Decoded::from_buf(&buf, false).unwrap(), "MP3".into());
+    engine.play_loaded(audio);
+    if engine.audio.is_some() {
+        // Звуковая карта открылась: неудачи с выходом не было. Сразу отпускаем её — другие
+        // тесты считают потоки PipeWire этого процесса.
+        engine.audio = None;
+        return;
+    }
+    assert!(engine.loaded, "трек потерян после неудачи с выходом");
+    assert!(engine.current_buf.is_some(), "скачанный трек не оставлен");
+    assert!(engine.paused, "неудача с выходом оставила плеер играющим");
+    let told = engine.sh().error.as_ref().map(|(e, _)| e.clone()).unwrap_or_default();
+    assert_eq!(told, super::output::NO_OUTPUT, "нет подсказки про выход");
+    // Play снова пробует открыть выход.
+    engine.cmd(Cmd::Resume);
+    assert!(engine.sh().error.is_some(), "Play не повторил попытку открыть выход");
+}
+
+#[test]
+fn auth_401_fails_immediately_and_update_token_restores_session() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    let t1 = crate::api::parse_track(&serde_json::json!({"id": 1, "title": "One", "durationMs": 120000})).unwrap();
+    let t2 = crate::api::parse_track(&serde_json::json!({"id": 2, "title": "Two", "durationMs": 120000})).unwrap();
+    e.api = Some(Api::new("old"));
+    e.uid = "u1".into();
+    e.sh().status = Status::Ready;
+    e.q.current = Some(t1);
+    e.q.queue.push_back(t2);
+    e.paused = false;
+
+    // 401 при загрузке трека сразу переводит статус в Failed и не проматывает очередь.
+    e.on_load_error("нет доступа (HTTP 401 Unauthorized) — токен не подошёл или истёк.".into());
+    assert!(matches!(e.sh().status, Status::Failed(_)));
+    assert!(e.paused);
+    assert_eq!(e.q.current.as_ref().map(|t| t.id.as_str()), Some("1"));
+    assert_eq!(e.errors_in_row, 0);
+
+    // Обновление токена заменяет Api и возвращает Ready без потери трека и очереди.
+    e.cmd(Cmd::UpdateToken("fresh".into()));
+    assert_eq!(e.api.as_ref().map(Api::token), Some("fresh"));
+    assert_eq!(e.sh().status, Status::Ready);
+    assert_eq!(e.q.current.as_ref().map(|t| t.id.as_str()), Some("1"));
+    assert_eq!(e.q.queue.len(), 1);
+}
+
+#[test]
+fn logout_resets_engine_state_and_drops_stale_account_reply() {
+    let mut e = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.api = Some(Api::new("old"));
+    e.uid = "u1".into();
+    e.errors_in_row = 5;
+    e.progress.insert("ep1".into(), 42.0);
+    e.wave.tune = Some(vec!["settingMoodEnergy:fun".into()]);
+    {
+        let mut s = e.sh();
+        s.status = Status::Ready;
+        s.has_plus = true;
+        s.error = Some(("old err".into(), Instant::now()));
+    }
+    let stale_gen = e.auth_gen;
+
+    e.cmd(Cmd::Logout);
+    assert_eq!(e.errors_in_row, 0);
+    assert!(e.progress.is_empty());
+    assert!(e.wave.tune.is_none());
+    assert_eq!(e.sh().status, Status::LoggedOut);
+    assert!(!e.sh().has_plus);
+    assert!(e.sh().error.is_none());
+
+    // Запоздалый ответ /account/status от прошлой сессии не возвращает вход обратно.
+    e.handle(Msg::Account(stale_gen, Ok(crate::api::Account { uid: "u1".into(), login: "user".into(), has_plus: true })));
+    assert_eq!(e.sh().status, Status::LoggedOut);
+    assert!(e.uid.is_empty());
 }
 
 #[test]

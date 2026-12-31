@@ -99,6 +99,8 @@ pub(super) struct CollectionState {
     pub playlists: Vec<Playlist>,
     pub albums: Vec<Album>,
     pub shown: Option<Arc<Data>>,
+    /// Ширина карточек, под которую взяты обложки, и прежняя: её обложки видны, пока грузятся новые.
+    pub card_w: [f32; 2],
     pub pl_tab: usize,
     pub album_tab: usize,
     pub liked_albums: HashSet<String>,
@@ -224,6 +226,8 @@ pub(super) struct PlaybackUiState {
     pub queue_ids: Vec<String>,
     pub trailer: Option<Trailer>,
     pub plays_sent: u64,
+    /// Последняя ошибка плеера: одно и то же сообщение показываем один раз.
+    pub error: Option<String>,
 }
 
 /// Станции «Радио» классического интерфейса.
@@ -260,6 +264,9 @@ pub(super) struct State {
     pub dark: bool,
     pub uid: String,
     pub net: Option<Net>,
+    /// В том числе однократный 401 от Net: помним до успешного продления или выхода.
+    pub auth_expired: bool,
+    pub last_refresh_check: Option<Instant>,
     /// Пока пользователь ничего не включил, плеер показывается пустым — как в официальном приложении.
     pub started: bool,
     pub plus_warned: bool,
@@ -289,6 +296,8 @@ impl State {
             dark,
             uid: String::new(),
             net: None,
+            auth_expired: false,
+            last_refresh_check: None,
             started: false,
             plus_warned: false,
             likes_private: false,
@@ -313,6 +322,46 @@ impl State {
         self.list.shown.as_ref()?;
         self.list.download.as_ref()?.stop_for(&self.uid, self.list.key.as_deref())
     }
+
+    /// Полный сброс данных и кэшей текущей сессии при выходе или протухании входа.
+    pub(super) fn reset_session(&mut self) {
+        self.profile_changes = None;
+        self.toast_timer = None;
+        self.auth_expired = false;
+        self.last_refresh_check = None;
+        self.net = None;
+        self.started = false;
+        self.plus_warned = false;
+        self.likes_private = false;
+        self.uid.clear();
+        self.track_id = None;
+        self.experiments.clear();
+        self.nav = NavState::default();
+        self.collection = CollectionState::default();
+        for stop in self.list.singles.values() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(dl) = self.list.download.take() {
+            dl.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.list = ListState::default();
+        self.artist = ArtistState::default();
+        self.search = SearchState::default();
+        self.browse = BrowseState::default();
+        self.menu = MenuState::default();
+        self.lyrics = LyricsState::default();
+        self.playback = PlaybackUiState::default();
+        self.classic.radio = RadioState::default();
+        self.wave.wheel.clear();
+        self.wave.wheel_seeds = None;
+        self.wave.tune_seeds.clear();
+        self.wave.liked.clear();
+        self.wave.busy.clear();
+        self.wave.tune.clear();
+        self.wave.cutout_raw = None;
+        self.wave.cutout_gen = self.wave.cutout_gen.wrapping_add(1);
+        self.wave.vibe_key = None;
+    }
 }
 
 #[cfg(test)]
@@ -330,4 +379,26 @@ fn privacy_writes_are_serial_and_rollback_to_last_success() {
     assert!(!value.toggle());
     assert!(!value.finish(true, true));
     assert!(value.desired);
+}
+
+#[cfg(test)]
+#[test]
+fn session_reset_cancels_downloads_and_forgets_account_data() {
+    let mut st = State::new(Config::default(), false);
+    let single = Arc::new(AtomicBool::new(false));
+    let batch = Arc::new(AtomicBool::new(false));
+    st.list.singles.insert("track".into(), single.clone());
+    st.list.download = Some(ListDownload {
+        uid: "10".into(), list_key: "likes".into(), stop: batch.clone(), done: 0, total: 1, active_id: None,
+    });
+    st.list.saved = Some(Default::default());
+    st.profile_changes = Some(Default::default());
+    st.auth_expired = true;
+    st.wave.vibe.occluded = true;
+    st.reset_session();
+    assert!(single.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(batch.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(st.list.saved.is_none() && st.profile_changes.is_none());
+    assert!(!st.auth_expired);
+    assert!(st.wave.vibe.occluded);
 }

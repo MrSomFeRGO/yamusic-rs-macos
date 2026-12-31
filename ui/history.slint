@@ -109,8 +109,6 @@ export component HistoryPage inherits Rectangle {
         for k in App.hist-count: Rectangle {
             property <int> idx: App.hist-first + k;
             property <HistRow> r: App.hist-rows[idx];
-            init => { App.hist-cover(idx); }
-            changed idx => { App.hist-cover(idx); }
             y: r.y;
             width: root.width;
             height: r.kind == 0 ? 26px : r.kind == 1 ? (r.label != "" ? 88px : 58px) : 56px;
@@ -133,6 +131,7 @@ export component HistoryPage inherits Rectangle {
                 x: root.row-x;
                 width: parent.width - root.row-x - 33px;
                 item: r.item;
+                current: idx == App.hist-current;
                 block: "history";
                 index: idx;
                 play => { App.hist-play(idx); }
@@ -142,6 +141,7 @@ export component HistoryPage inherits Rectangle {
                 x: root.row-x;
                 width: parent.width - root.row-x - 33px;
                 item: r.item;
+                current: idx == App.hist-current;
                 pos: r.pos;
                 block: "history";
                 index: idx;

@@ -194,6 +194,8 @@ pub(super) struct CoverModel<T> {
     images: Images,
     /// Обложки в пути: строка и номер обложки в ней.
     asked: RefCell<HashSet<(usize, usize)>>,
+    /// Прежний размер тех же обложек: он виден, пока грузится новый.
+    pub was: Cell<u32>,
     notify: ModelNotify,
     this: Weak<Self>,
 }
@@ -249,13 +251,17 @@ impl<T> Drop for Asked<T> {
 
 impl<T: Clone + 'static> CoverModel<T> {
     pub fn new(images: &Images, rows: Vec<(T, Vec<Cover<T>>)>) -> Rc<CoverModel<T>> {
-        Rc::new_cyclic(|this| CoverModel { rows, images: images.clone(), asked: Default::default(), notify: Default::default(), this: this.clone() })
+        Rc::new_cyclic(|this| CoverModel { rows, images: images.clone(), asked: Default::default(), was: Default::default(), notify: Default::default(), this: this.clone() })
     }
 
     fn ask(&self, at: (usize, usize), cover: &Cover<T>) -> Option<Image> {
         let image = self.images.cached(&cover.url, cover.px);
-        if image.is_some() || !self.asked.borrow_mut().insert(at) {
+        if image.is_some() {
             return image;
+        }
+        let was = self.images.cached(&cover.url, self.was.get());
+        if !self.asked.borrow_mut().insert(at) {
+            return was;
         }
         let asked = Asked { model: self.this.clone(), at };
         self.images.get_shown(&cover.url, cover.px, move |_| {
@@ -265,7 +271,7 @@ impl<T: Clone + 'static> CoverModel<T> {
                 m.notify.row_changed(row);
             }
         });
-        None
+        was
     }
 }
 
@@ -297,15 +303,35 @@ impl<T: Clone + 'static> Model for CoverModel<T> {
 }
 
 #[cfg(test)]
-#[test]
-fn recent_tracks_insertions_removals_and_eviction() {
-    let mut recent = Recent::default();
-    for i in 0..=RECENT { let _ = recent.touch(i); }
-    assert!(!recent.contains(0));
-    recent.shift(1, true);
-    assert!(!recent.contains(1));
-    assert!(recent.contains(RECENT + 1));
-    recent.shift(2, false);
-    assert!(!recent.contains(1));
-    assert!(recent.contains(RECENT));
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_tracks_insertions_removals_and_eviction() {
+        let mut recent = Recent::default();
+        for i in 0..=RECENT { let _ = recent.touch(i); }
+        assert!(!recent.contains(0));
+        recent.shift(1, true);
+        assert!(!recent.contains(1));
+        assert!(recent.contains(RECENT + 1));
+        recent.shift(2, false);
+        assert!(!recent.contains(1));
+        assert!(recent.contains(RECENT));
+    }
+
+    #[test]
+    fn previous_size_is_shown_until_the_new_one_loads() {
+        let images = Images::new(false);
+        let load = |px: u32| images.done(format!("#{px}"), Some(RgbaImage { pixels: vec![0; (px * px * 4) as usize], width: px, height: px }));
+        // Без адреса обложка в сеть не просится: картинки кладём в кэш сами.
+        let cover = Cover { url: String::new(), px: 200, set: |row: &mut Image, img| *row = img };
+        let model = CoverModel::new(&images, vec![(Image::default(), vec![cover])]);
+        let shown = || model.row_data(0).unwrap().size().width;
+        load(186);
+        assert_eq!(shown(), 0);
+        model.was.set(186);
+        assert_eq!(shown(), 186);
+        load(200);
+        assert_eq!(shown(), 200);
+    }
 }

@@ -8,17 +8,17 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 use state::ListDownload;
-use yamusic_core::api::Track;
+use yamusic_core::api::{Api, Track};
 use yamusic_core::config::{log, Config};
-use yamusic_core::data::net_store::Data;
+use yamusic_core::data::net_store::{Data, Net};
 use yamusic_core::data::save::{list_dir, save_track, saved_already, Naming};
 use yamusic_core::fmt::tracks_word;
-use yamusic_core::player::{Cmd, Loudness};
+use yamusic_core::player::{Cmd, Loudness, Status};
 
 use crate::platform::sys;
 
 use super::{keys, session, state, with_ctx, with_session, SESSION, App, Ctx, Page, T, Theme};
-use super::shell::{apply_mode, check_updates_now, clear_update};
+use super::shell::{apply_mode, check_updates_now, clear_update, notifier};
 
 const DONATE_URL: &str = "https://pay.cloudtips.ru/p/befb620d";
 
@@ -38,7 +38,13 @@ enum Refresh {
     Idle,
     Pending,
     RetryAt(Instant),
+    /// Продление опередило ответ на первоначальный Login.
     Updated,
+    /// Новый Login уже отправлен. Второй отказ завершает сессию.
+    Retried,
+    /// Плеер ещё может показывать старый 401 до обработки UpdateToken.
+    Applying(Instant),
+    Rejected,
 }
 
 impl Refresh {
@@ -47,7 +53,7 @@ impl Refresh {
         if error.starts_with("сеть:") || error.starts_with("ответ OAuth:") {
             Self::RetryAt(Instant::now() + Duration::from_secs(30))
         } else {
-            Self::Idle
+            Self::Rejected
         }
     }
 }
@@ -61,13 +67,56 @@ fn retry_after_refresh(token: Option<&str>, send: impl FnOnce(Cmd)) -> bool {
     match REFRESH.get() {
         Refresh::Pending | Refresh::RetryAt(_) => true,
         Refresh::Updated => {
-            REFRESH.set(Refresh::Idle);
+            REFRESH.set(Refresh::Retried);
             let Some(token) = token else { return false };
             send(Cmd::Login(token.to_owned()));
             true
         }
-        Refresh::Idle => false,
+        Refresh::Idle | Refresh::Retried | Refresh::Rejected | Refresh::Applying(_) => false,
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum AuthAction {
+    Wait,
+    Check,
+    Refresh,
+    Logout,
+}
+
+/// Плеер повторяет статус при каждом опросе, а Net сообщает о 401 только один раз.
+fn auth_action(st: &mut state::State, status: &Status, net_failed: bool, send: impl Fn(Cmd)) -> AuthAction {
+    let player_failed = matches!(status, Status::Failed(e) if yamusic_core::api::is_auth_error(e));
+    match REFRESH.get() {
+        Refresh::Applying(at) if player_failed && !net_failed && at.elapsed() < Duration::from_secs(30) => return AuthAction::Wait,
+        Refresh::Applying(_) => REFRESH.set(Refresh::Idle),
+        Refresh::Updated if *status == Status::Ready => {
+            // Старый вход успел пройти. Обновляем API, не сбрасывая очередь.
+            REFRESH.set(Refresh::Idle);
+            if let Some(token) = &st.cfg.token {
+                send(Cmd::UpdateToken(token.clone()));
+            }
+        }
+        Refresh::Retried if *status == Status::Ready => REFRESH.set(Refresh::Idle),
+        Refresh::RetryAt(at) if Instant::now() >= at => REFRESH.set(Refresh::Idle),
+        _ => {}
+    }
+    if player_failed || net_failed || st.auth_expired {
+        if retry_after_refresh(st.cfg.token.as_deref(), send) {
+            // После повторного Login ждём его собственный результат, прежний 401 уже обработан.
+            st.auth_expired = !matches!(REFRESH.get(), Refresh::Retried);
+            return AuthAction::Wait;
+        }
+        if matches!(REFRESH.get(), Refresh::Rejected | Refresh::Retried) || st.cfg.refresh_token.is_none() {
+            return AuthAction::Logout;
+        }
+        st.auth_expired = true;
+        return AuthAction::Refresh;
+    }
+    if *status == Status::Ready && st.last_refresh_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(6 * 3600)) {
+        return AuthAction::Check;
+    }
+    AuthAction::Wait
 }
 
 impl Ctx {
@@ -126,6 +175,8 @@ impl Ctx {
     fn login_done(self: &Rc<Self>, t: yamusic_core::api::auth::Token) {
         {
             let mut st = self.st.borrow_mut();
+            st.auth_expired = false;
+            st.last_refresh_check = Some(Instant::now());
             st.cfg.token = Some(t.access.clone());
             if t.refresh.is_some() {
                 st.cfg.refresh_token = t.refresh;
@@ -144,103 +195,107 @@ impl Ctx {
 
     /// Токен живёт около года: за месяц до конца продлеваем его в фоне.
     pub(super) fn refresh_token_if_needed(self: &Rc<Self>) {
-        let (refresh, expires) = {
-            let st = self.st.borrow();
-            (st.cfg.refresh_token.clone(), st.cfg.token_expires)
-        };
-        let (Some(refresh), Some(expires)) = (refresh, expires) else { return };
-        if expires > yamusic_core::config::now_secs() + 30 * 86400 {
+        let mut st = self.st.borrow_mut();
+        st.last_refresh_check = Some(Instant::now());
+        if st.cfg.token_expires.is_some_and(|expires| expires <= yamusic_core::config::now_secs() + 30 * 86400) {
+            drop(st);
+            self.start_token_refresh();
+        }
+    }
+
+    pub(super) fn sync_auth(self: &Rc<Self>, status: &Status) {
+        let mut st = self.st.borrow_mut();
+        let net_failed = st.net.as_ref().is_some_and(Net::take_auth_failed);
+        let action = auth_action(&mut st, status, net_failed, |cmd| self.player.send(cmd));
+        drop(st);
+        match action {
+            AuthAction::Wait => {}
+            AuthAction::Check => self.refresh_token_if_needed(),
+            AuthAction::Refresh => self.start_token_refresh(),
+            AuthAction::Logout => self.clear_session(false),
+        }
+    }
+
+    fn start_token_refresh(self: &Rc<Self>) {
+        if matches!(REFRESH.get(), Refresh::Pending) {
             return;
         }
+        let mut st = self.st.borrow_mut();
+        let Some(refresh) = st.cfg.refresh_token.clone() else { return };
+        st.last_refresh_check = Some(Instant::now());
         let generation = session();
         REFRESH.set(Refresh::Pending);
         std::thread::spawn(move || {
-            let result = yamusic_core::api::auth::refresh(&refresh);
+            let res = yamusic_core::api::auth::refresh(&refresh);
             let _ = slint::invoke_from_event_loop(move || with_session(generation, |c| {
-                let mut st = c.st.borrow_mut();
-                if st.cfg.refresh_token.as_ref() != Some(&refresh) || st.cfg.token.is_none() {
-                    return;
-                }
-                let t = match result {
-                    Ok(t) => t,
-                    Err(e) => {
-                        REFRESH.set(Refresh::failed(&e));
-                        return log(format!("продление токена: {e}"));
-                    }
-                };
-                REFRESH.set(if st.cfg.token.as_ref() != Some(&t.access) { Refresh::Updated } else { Refresh::Idle });
-                st.cfg.token = Some(t.access);
-                if t.refresh.is_some() {
-                    st.cfg.refresh_token = t.refresh;
-                }
-                st.cfg.token_expires = t.expires_in.map(|s| yamusic_core::config::now_secs() + s);
-                st.cfg.save();
+                c.finish_token_refresh(&refresh, res);
             }));
         });
     }
 
-    pub(super) fn login_rejected(self: &Rc<Self>) {
-        // Таймер опрашивает тот же 401, пока не удастся продлить вход.
-        if matches!(REFRESH.get(), Refresh::RetryAt(at) if Instant::now() >= at) {
-            self.refresh_token_if_needed();
+    fn finish_token_refresh(self: &Rc<Self>, refresh: &str, res: Result<yamusic_core::api::auth::Token, String>) {
+        let mut st = self.st.borrow_mut();
+        if st.cfg.refresh_token.as_deref() != Some(refresh) || st.cfg.token.is_none() {
             return;
         }
-        {
-            let mut st = self.st.borrow_mut();
-            if retry_after_refresh(st.cfg.token.as_deref(), |cmd| self.player.send(cmd)) {
+        let t = match res {
+            Ok(t) => t,
+            Err(e) => {
+                log(format!("продление токена: {e}"));
+                REFRESH.set(Refresh::failed(&e));
+                if st.auth_expired && matches!(REFRESH.get(), Refresh::Rejected) {
+                    drop(st);
+                    self.clear_session(false);
+                }
                 return;
             }
-            st.cfg.forget_token();
-            st.cfg.forget_refresh();
-            st.cfg.token_expires = None;
-            st.cfg.save();
+        };
+        st.auth_expired = false;
+        st.cfg.token = Some(t.access.clone());
+        if t.refresh.is_some() {
+            st.cfg.refresh_token = t.refresh;
         }
-        self.login_start();
+        st.cfg.token_expires = t.expires_in.map(|s| yamusic_core::config::now_secs() + s);
+        st.cfg.save();
+        st.playback.error = None;
+        if st.net.is_none() {
+            REFRESH.set(Refresh::Updated);
+            drop(st);
+            self.sync_auth(&self.player.state().status);
+        } else {
+            st.net = Some(Net::new(Api::new(&t.access), st.uid.clone(), notifier()));
+            drop(st);
+            REFRESH.set(Refresh::Applying(Instant::now()));
+            self.player.send(Cmd::UpdateToken(t.access));
+            self.refresh();
+        }
     }
 
     fn logout(self: &Rc<Self>) {
+        self.clear_session(true);
+    }
+
+    fn clear_session(self: &Rc<Self>, revoke: bool) {
+        self.new_play_request();
         self.player.send(Cmd::Logout);
         {
             let mut st = self.st.borrow_mut();
-            if let Some(token) = st.cfg.token.clone() {
-                std::thread::spawn(move || match yamusic_core::api::auth::revoke(&token) {
-                    Ok(()) => log("выход: токен отозван"),
-                    Err(e) => log(format!("выход: токен не отозван: {e}")),
-                });
+            if revoke {
+                if let Some(token) = st.cfg.token.clone() {
+                    std::thread::spawn(move || match yamusic_core::api::auth::revoke(&token) {
+                        Ok(()) => log("выход: токен отозван"),
+                        Err(e) => log(format!("выход: токен не отозван: {e}")),
+                    });
+                }
             }
             st.cfg.forget_token();
             st.cfg.forget_refresh();
             st.cfg.token_expires = None;
             st.cfg.save();
-            st.net = None;
-            st.started = false;
-            st.plus_warned = false;
-            st.likes_private = false;
-            st.uid.clear();
-            for stop in st.list.singles.values() {
-                stop.store(true, Ordering::Relaxed);
-            }
-            if let Some(d) = st.list.download.take() {
-                d.stop.store(true, Ordering::Relaxed);
-            }
-            st.profile_changes = None;
-            st.collection = Default::default();
-            st.artist = Default::default();
-            st.classic.radio = Default::default();
-            st.menu = Default::default();
-            st.wave.liked.clear();
-            st.wave.busy.clear();
-            st.wave.tune.clear();
-            st.wave.tune_seeds.clear();
-            st.wave.wheel.clear();
-            st.wave.wheel_seeds = None;
-            st.experiments.clear();
-            st.track_id = None;
-            st.playback = Default::default();
-            self.new_play_request();
-            st.nav.history.clear();
-            st.nav.forward.clear();
+            st.reset_session();
         }
+        self.tracks.set_vec(Vec::new());
+        *self.list_covers.borrow_mut() = Default::default();
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_login(SharedString::new());
@@ -258,6 +313,8 @@ impl Ctx {
         app.set_menu_playlist_has(ModelRc::default());
         app.set_playlists(ModelRc::default());
         app.set_albums(ModelRc::default());
+        app.set_top_artists(ModelRc::default());
+        app.set_my_artists(ModelRc::default());
         app.set_stash_tracks(ModelRc::default());
         app.set_stash_cover(Image::default());
         app.set_likes_cover(Image::default());
@@ -273,14 +330,19 @@ impl Ctx {
         app.set_less_ai(false);
         yamusic_core::api::LESS_AI.store(false, Ordering::Relaxed);
         self.dismiss_dialogs();
+        self.reset_lyrics();
         app.set_fullscreen(false);
+        app.set_cutout(Image::default());
+        app.set_has_cutout(false);
+        app.set_has_track(false);
+        app.set_playing(false);
+        app.set_wave_context(false);
+        app.set_source_title(SharedString::new());
+        app.set_queue_title(SharedString::new());
+        app.set_queue_header(SharedString::new());
+        app.set_title(SharedString::new());
+        app.set_artists(SharedString::new());
         self.navigate(Page::Wave, None, false);
-        {
-            let mut st = self.st.borrow_mut();
-            st.list = Default::default();
-            st.search = Default::default();
-            st.browse = Default::default();
-        }
         self.login_start();
     }
 
@@ -735,6 +797,53 @@ fn old_login_failure_waits_for_refresh_and_retries_once() {
         assert!(matches!(retry, Some(Cmd::Login(t)) if t == "new"));
         assert!(!retry_after_refresh(Some("new"), |_| panic!()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn login_retry_consumes_the_old_401_and_waits_for_the_new_result() {
+    let mut st = state::State::new(Config::default(), false);
+    st.cfg.token = Some("new".into());
+    st.cfg.refresh_token = Some("refresh".into());
+    st.last_refresh_check = Some(Instant::now());
+    let failed = Status::Failed("HTTP 401".into());
+    for success in [true, false] {
+        REFRESH.set(Refresh::Updated);
+        let sent = Cell::new(false);
+        assert_eq!(auth_action(&mut st, &failed, false, |cmd| {
+            assert!(matches!(cmd, Cmd::Login(t) if t == "new"));
+            assert!(!sent.replace(true));
+        }), AuthAction::Wait);
+        assert!(sent.get());
+        assert_eq!(auth_action(&mut st, &Status::Connecting, false, |_| panic!()), AuthAction::Wait);
+        if success {
+            assert_eq!(auth_action(&mut st, &Status::Ready, false, |_| panic!()), AuthAction::Wait);
+        } else {
+            assert_eq!(auth_action(&mut st, &failed, false, |_| panic!()), AuthAction::Logout);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn net_401_survives_transport_backoff_and_shares_the_player_refresh() {
+    let mut st = state::State::new(Config::default(), false);
+    st.cfg.refresh_token = Some("refresh".into());
+    st.last_refresh_check = Some(Instant::now());
+    REFRESH.set(Refresh::Idle);
+    assert_eq!(auth_action(&mut st, &Status::Ready, true, |_| panic!()), AuthAction::Refresh);
+    REFRESH.set(Refresh::Pending);
+    let failed = Status::Failed("HTTP 401".into());
+    assert_eq!(auth_action(&mut st, &failed, false, |_| panic!()), AuthAction::Wait);
+    REFRESH.set(Refresh::failed("сеть: timeout"));
+    assert_eq!(auth_action(&mut st, &Status::Ready, false, |_| panic!()), AuthAction::Wait);
+    REFRESH.set(Refresh::RetryAt(Instant::now()));
+    assert_eq!(auth_action(&mut st, &Status::Ready, false, |_| panic!()), AuthAction::Refresh);
+    st.auth_expired = false;
+    REFRESH.set(Refresh::Applying(Instant::now()));
+    assert_eq!(auth_action(&mut st, &failed, false, |_| panic!()), AuthAction::Wait);
+    assert_eq!(auth_action(&mut st, &Status::Ready, false, |_| panic!()), AuthAction::Wait);
+    assert_eq!(auth_action(&mut st, &failed, false, |_| panic!()), AuthAction::Refresh);
 }
 
 #[cfg(test)]

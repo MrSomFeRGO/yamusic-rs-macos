@@ -5,6 +5,7 @@ use crate::api::{Album, Api, Artist, ArtistFull, Collection, Lyrics, Playlist, R
 use crate::config::log;
 use crate::player::{After, Cmd, ListKind, Player, Source};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -68,6 +69,7 @@ pub struct Net {
     store: Store,
     notify: Notify,
     pub toast: Toast,
+    auth_failed: Arc<AtomicBool>,
 }
 
 fn fetch(api: &Api, uid: &str, key: &str) -> Res<Data> {
@@ -194,7 +196,12 @@ fn fetch(api: &Api, uid: &str, key: &str) -> Res<Data> {
 
 impl Net {
     pub fn new(api: Api, uid: String, notify: Notify) -> Self {
-        Net { api, uid, store: Default::default(), notify, toast: Default::default() }
+        Net { api, uid, store: Default::default(), notify, toast: Default::default(), auth_failed: Arc::default() }
+    }
+
+    /// Вернуть true один раз, если фоновый запрос получил HTTP 401.
+    pub fn take_auth_failed(&self) -> bool {
+        self.auth_failed.swap(false, Ordering::AcqRel)
     }
 
     /// None — ещё грузится.
@@ -303,11 +310,15 @@ impl Net {
     }
 
     fn load(&self, key: &str) {
-        let (api, uid, store, notify, key) = (self.api.clone(), self.uid.clone(), self.store.clone(), self.notify.clone(), key.to_string());
+        let (api, uid, store, notify, auth_failed, key) =
+            (self.api.clone(), self.uid.clone(), self.store.clone(), self.notify.clone(), self.auth_failed.clone(), key.to_string());
         std::thread::spawn(move || loop {
             let res = fetch(&api, &uid, &key).map(Arc::new);
             if let Err(e) = &res {
                 log(format!("{key}: {e}"));
+                if crate::api::is_auth_error(e) {
+                    auth_failed.store(true, Ordering::Release);
+                }
             }
             let mut st = store.lock().unwrap();
             let slot = st.entry(key.clone()).or_insert(Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
